@@ -89,10 +89,28 @@ interface MensajeChat {
   tallaJean?: string;
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080")
+  .trim()
+  .replace(/\/+$/, "");
+const API_URL =
+  RAW_API_URL.startsWith("http://") || RAW_API_URL.startsWith("https://")
+    ? RAW_API_URL
+    : `https://${RAW_API_URL}`;
+
 const WHATSAPP_TIENDA = "573113489347";
 const TIKTOK_URL = "https://www.tiktok.com/@urban_streetfyc?_r=1&_t=ZS-9C3p04HQNls";
 const ORDEN_TALLAS_CAMISA = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL"];
+
+function resolverUrlMedia(url?: string | null): string {
+  if (!url) return "";
+  if (url.startsWith("http://localhost:8080")) {
+    return url.replace("http://localhost:8080", API_URL);
+  }
+  if (url.startsWith("/")) {
+    return `${API_URL}${url}`;
+  }
+  return url;
+}
 
 const GEOGRAFIA: Record<string, Record<string, string[]>> = {
   Colombia: {
@@ -181,6 +199,9 @@ export default function UrbanStreetPlatform() {
   const [productos, setProductos] = useState<Producto[]>([]);
   const [coleccion, setColeccion] = useState<NuevaColeccionConfig | null>(null);
   const [reglaDescuento, setReglaDescuento] = useState<ReglaDescuento | null>(null);
+  const [cargandoCatalogo, setCargandoCatalogo] = useState(true);
+  const [errorConexion, setErrorConexion] = useState<string | null>(null);
+
   const [categoriaActiva, setCategoriaActiva] = useState("Todas");
   const [generoFiltro, setGeneroFiltro] = useState("Todos");
   const [soloOfertas, setSoloOfertas] = useState(false);
@@ -204,7 +225,7 @@ export default function UrbanStreetPlatform() {
   const [tablaTallasAbierta, setTablaTallasAbierta] = useState(false);
   const [privacidadAbierta, setPrivacidadAbierta] = useState(false);
   const [garantiasAbierta, setGarantiasAbierta] = useState(false);
-  const [trabajaAbierto, setTrabajaAbierto] = useState(false);
+  const [trabajaAbierto, setTrabajaAbierta] = useState(false);
   const [cvNombre, setCvNombre] = useState("");
   const [cvCiudad, setCvCiudad] = useState("");
   const [cvWhatsapp, setCvWhatsapp] = useState("");
@@ -277,12 +298,16 @@ export default function UrbanStreetPlatform() {
     }
   }, [carrito]);
 
-  const sincronizarConRust = async () => {
+  const sincronizarConRust = async (intento = 1) => {
+    if (intento === 1) {
+      setCargandoCatalogo(true);
+      setErrorConexion(null);
+    }
     try {
       const [resProd, resDesc, resCol] = await Promise.all([
-        fetch(`${API_URL}/api/productos`),
-        fetch(`${API_URL}/api/regla-descuento`),
-        fetch(`${API_URL}/api/coleccion`),
+        fetch(`${API_URL}/api/productos`, { cache: "no-store" }),
+        fetch(`${API_URL}/api/regla-descuento`, { cache: "no-store" }),
+        fetch(`${API_URL}/api/coleccion`, { cache: "no-store" }),
       ]);
       if (resProd.ok) {
         const lista: Producto[] = await resProd.json();
@@ -307,11 +332,29 @@ export default function UrbanStreetPlatform() {
           });
           return copia;
         });
+        setErrorConexion(null);
+        setCargandoCatalogo(false);
+      } else if (intento < 3) {
+        setTimeout(() => sincronizarConRust(intento + 1), 4000);
+        return;
+      } else {
+        setErrorConexion(
+          `El servidor respondió con estado ${resProd.status} desde ${API_URL}.`
+        );
+        setCargandoCatalogo(false);
       }
       if (resDesc.ok) setReglaDescuento(await resDesc.json());
       if (resCol.ok) setColeccion(await resCol.json());
     } catch (e) {
-      console.error(e);
+      console.error("Error conectando con API_URL:", API_URL, e);
+      if (intento < 3) {
+        setTimeout(() => sincronizarConRust(intento + 1), 4000);
+        return;
+      }
+      setErrorConexion(
+        `No se pudo conectar con el backend (${API_URL}). Si Render estaba en reposo, espera 30 segundos y pulsa Reintentar.`
+      );
+      setCargandoCatalogo(false);
     }
   };
 
@@ -865,7 +908,7 @@ export default function UrbanStreetPlatform() {
                 {countdown.lanzada && coleccion.media_url ? (
                   coleccion.media_tipo === "video" ? (
                     <video
-                      src={coleccion.media_url}
+                      src={resolverUrlMedia(coleccion.media_url)}
                       autoPlay
                       loop
                       muted
@@ -874,7 +917,7 @@ export default function UrbanStreetPlatform() {
                     />
                   ) : (
                     <img
-                      src={coleccion.media_url}
+                      src={resolverUrlMedia(coleccion.media_url)}
                       alt={coleccion.titulo}
                       className="w-full h-auto max-h-[460px] object-contain"
                     />
@@ -958,6 +1001,30 @@ export default function UrbanStreetPlatform() {
           </div>
         </div>
 
+        {cargandoCatalogo && productos.length === 0 && (
+          <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-8 text-center space-y-2 mb-6">
+            <p className="text-sm font-extrabold text-purple-300 animate-pulse">
+              ⏳ Conectando con el catálogo oficial de Urban Street...
+            </p>
+            <p className="text-xs text-zinc-400">
+              Si el servidor en Render estaba en reposo, puede tardar hasta 50 segundos en despertar.
+            </p>
+          </div>
+        )}
+
+        {errorConexion && productos.length === 0 && (
+          <div className="bg-rose-950/40 border border-rose-500/50 rounded-2xl p-6 text-center space-y-3 mb-6">
+            <p className="text-xs sm:text-sm font-bold text-rose-200">⚠️ {errorConexion}</p>
+            <button
+              type="button"
+              onClick={() => sincronizarConRust(1)}
+              className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-extrabold uppercase px-5 py-2.5 rounded-xl transition"
+            >
+              🔄 Reintentar conexión
+            </button>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7 items-start">
           {productosFiltrados.map((prod) => {
             const tallasOrdenadas = obtenerTallasOrdenadas(prod);
@@ -1014,7 +1081,7 @@ export default function UrbanStreetPlatform() {
 
                     {prod.imagen_url ? (
                       <img
-                        src={prod.imagen_url}
+                        src={resolverUrlMedia(prod.imagen_url)}
                         alt={prod.nombre}
                         className="w-full h-auto max-h-[440px] object-contain mx-auto group-hover:scale-[1.03] transition duration-300"
                       />
@@ -1163,7 +1230,7 @@ export default function UrbanStreetPlatform() {
               >
                 {productoZoomModal.imagen_url ? (
                   <img
-                    src={productoZoomModal.imagen_url}
+                    src={resolverUrlMedia(productoZoomModal.imagen_url)}
                     alt={productoZoomModal.nombre}
                     style={
                       zoomActivo
@@ -2120,7 +2187,7 @@ export default function UrbanStreetPlatform() {
                               <div className="bg-zinc-900 rounded-lg h-24 flex items-center justify-center overflow-hidden mb-1.5">
                                 {prod.imagen_url ? (
                                   <img
-                                    src={prod.imagen_url}
+                                    src={resolverUrlMedia(prod.imagen_url)}
                                     alt={prod.nombre}
                                     className="w-full h-full object-contain"
                                   />

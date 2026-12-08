@@ -130,7 +130,24 @@ interface ReporteVendedorPersonal {
   facturas: FacturaAutomatica[];
 }
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
+const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080")
+  .trim()
+  .replace(/\/+$/, "");
+const API_URL =
+  RAW_API_URL.startsWith("http://") || RAW_API_URL.startsWith("https://")
+    ? RAW_API_URL
+    : `https://${RAW_API_URL}`;
+
+function resolverUrlMedia(url?: string | null): string {
+  if (!url) return "";
+  if (url.startsWith("http://localhost:8080")) {
+    return url.replace("http://localhost:8080", API_URL);
+  }
+  if (url.startsWith("/")) {
+    return `${API_URL}${url}`;
+  }
+  return url;
+}
 
 const PRESET_TALLAS_CAMISA: Record<string, number> = {
   S: 5,
@@ -248,7 +265,9 @@ export default function UrbanStreetAdminPanel() {
       setTabActiva(user.rol === "ADMIN" ? "dashboard" : "venta_asistida");
       await cargarTodo(limpio, user.rol);
     } catch {
-      setErrorLogin("No se pudo conectar con el servidor Rust.");
+      setErrorLogin(
+        `No se pudo conectar con el servidor Rust (${API_URL}). Si Render estaba en reposo, espera 30 segundos e intenta de nuevo.`
+      );
     } finally {
       setCargandoLogin(false);
     }
@@ -1008,7 +1027,7 @@ export default function UrbanStreetAdminPanel() {
                         </span>
                         {f.comprobante_url && (
                           <a
-                            href={f.comprobante_url}
+                            href={resolverUrlMedia(f.comprobante_url)}
                             target="_blank"
                             rel="noreferrer"
                             className="text-[11px] text-sky-400 underline font-bold"
@@ -1349,7 +1368,7 @@ export default function UrbanStreetAdminPanel() {
                 />
                 {prodImagenUrl && (
                   <img
-                    src={prodImagenUrl}
+                    src={resolverUrlMedia(prodImagenUrl)}
                     alt="Vista previa"
                     className="h-28 w-auto object-contain rounded-lg border border-zinc-800"
                   />
@@ -1483,7 +1502,7 @@ export default function UrbanStreetAdminPanel() {
                     <div className="flex items-center gap-3">
                       {p.imagen_url ? (
                         <img
-                          src={p.imagen_url}
+                          src={resolverUrlMedia(p.imagen_url)}
                           alt={p.nombre}
                           className="w-14 h-14 object-contain bg-zinc-950 rounded-xl border border-zinc-800"
                         />
@@ -1848,7 +1867,7 @@ export default function UrbanStreetAdminPanel() {
                     </p>
                   </div>
                   <a
-                    href={cv.cv_url}
+                    href={resolverUrlMedia(cv.cv_url)}
                     target="_blank"
                     rel="noreferrer"
                     className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase px-4 py-2 rounded-lg"
