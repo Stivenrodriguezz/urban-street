@@ -1,5 +1,4 @@
 "use client";
-
 import React, { useEffect, useState } from "react";
 
 interface Producto {
@@ -82,9 +81,18 @@ interface ItemCarrito {
   reservaId?: string;
 }
 
+interface MensajeChat {
+  autor: "ia" | "user";
+  texto: string;
+  productos?: Producto[];
+  tallaCamisa?: string;
+  tallaJean?: string;
+}
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080";
-const WHATSAPP_TIENDA = "573000000000";
+const WHATSAPP_TIENDA = "573113489347";
 const TIKTOK_URL = "https://www.tiktok.com/@urban_streetfyc?_r=1&_t=ZS-9C3p04HQNls";
+const ORDEN_TALLAS_CAMISA = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL"];
 
 const GEOGRAFIA: Record<string, Record<string, string[]>> = {
   Colombia: {
@@ -122,6 +130,53 @@ const GEOGRAFIA: Record<string, Record<string, string[]>> = {
   },
 };
 
+function esPrendaJean(categoria: string, nombre: string): boolean {
+  const txt = `${categoria} ${nombre}`.toLowerCase();
+  return (
+    txt.includes("jean") ||
+    txt.includes("pantal") ||
+    txt.includes("cargo") ||
+    txt.includes("denim") ||
+    txt.includes("jogger") ||
+    txt.includes("bermuda")
+  );
+}
+
+function obtenerTallasOrdenadas(prod: Producto): [string, number][] {
+  const entradas = Object.entries(prod.tallas_stock);
+  const esJean = esPrendaJean(prod.categoria, prod.nombre);
+  return entradas.sort(([a], [b]) => {
+    if (esJean) {
+      const na = parseInt(a, 10);
+      const nb = parseInt(b, 10);
+      if (!isNaN(na) && !isNaN(nb)) return na - nb;
+    }
+    const ia = ORDEN_TALLAS_CAMISA.indexOf(a.toUpperCase());
+    const ib = ORDEN_TALLAS_CAMISA.indexOf(b.toUpperCase());
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+function obtenerTallaIdealProducto(
+  prod: Producto,
+  tallaCamisaSugerida?: string,
+  tallaJeanSugerida?: string
+): string {
+  const esJean = esPrendaJean(prod.categoria, prod.nombre);
+  const ideal = esJean ? tallaJeanSugerida : tallaCamisaSugerida;
+  const tallasOrdenadas = obtenerTallasOrdenadas(prod);
+
+  if (ideal && (prod.tallas_stock[ideal] ?? 0) > 0) {
+    return ideal;
+  }
+  const disponible = tallasOrdenadas.find(([, c]) => c > 0);
+  if (disponible) return disponible[0];
+  return tallasOrdenadas[0]?.[0] || (esJean ? "32" : "M");
+}
+
 export default function UrbanStreetPlatform() {
   const [productos, setProductos] = useState<Producto[]>([]);
   const [coleccion, setColeccion] = useState<NuevaColeccionConfig | null>(null);
@@ -131,6 +186,7 @@ export default function UrbanStreetPlatform() {
   const [soloOfertas, setSoloOfertas] = useState(false);
   const [busqueda, setBusqueda] = useState("");
   const [tallasSeleccionadas, setTallasSeleccionadas] = useState<Record<string, string>>({});
+  const [cantidadesSeleccionadas, setCantidadesSeleccionadas] = useState<Record<string, number>>({});
 
   // Modal flotante con Zoom 2.2x
   const [productoZoomModal, setProductoZoomModal] = useState<Producto | null>(null);
@@ -140,7 +196,6 @@ export default function UrbanStreetPlatform() {
   const [countdown, setCountdown] = useState({ dias: 0, horas: 0, min: 0, seg: 0, lanzada: true });
   const [modoOutfit, setModoOutfit] = useState<"catalogo" | "carrito">("catalogo");
   const [seleccionComboIds, setSeleccionComboIds] = useState<string[]>([]);
-
   const [carritoAbierto, setCarritoAbierto] = useState(false);
   const [carrito, setCarrito] = useState<ItemCarrito[]>([]);
   const [cuponInput, setCuponInput] = useState("");
@@ -150,7 +205,6 @@ export default function UrbanStreetPlatform() {
   const [privacidadAbierta, setPrivacidadAbierta] = useState(false);
   const [garantiasAbierta, setGarantiasAbierta] = useState(false);
   const [trabajaAbierto, setTrabajaAbierto] = useState(false);
-
   const [cvNombre, setCvNombre] = useState("");
   const [cvCiudad, setCvCiudad] = useState("");
   const [cvWhatsapp, setCvWhatsapp] = useState("");
@@ -173,18 +227,27 @@ export default function UrbanStreetPlatform() {
     tiempo_estimado: "1 a 2 días hábiles (Bogotá D.C.)",
     nota_tarifa: "Tarifa urbana estándar garantizada en Bogotá D.C.",
   });
-
   const [pasarelaPendiente, setPasarelaPendiente] = useState<FacturaAutomatica | null>(null);
   const [facturaFinal, setFacturaFinal] = useState<FacturaAutomatica | null>(null);
 
+  // Estado Asesor IA Gilder Avanzado
   const [chatAbierto, setChatAbierto] = useState(false);
-  const [estatura, setEstatura] = useState("177");
+  const [estatura, setEstatura] = useState("175");
+  const [contexturaIA, setContexturaIA] = useState("atletico");
+  const [generoIA, setGeneroIA] = useState("Todos");
+  const [colorIA, setColorIA] = useState("");
   const [mensajeIA, setMensajeIA] = useState("");
-  const [historialChat, setHistorialChat] = useState<{ autor: "ia" | "user"; texto: string }[]>([
+  const [cargandoIA, setCargandoIA] = useState(false);
+  const [outfitChatSeleccionado, setOutfitChatSeleccionado] = useState<
+    { producto: Producto; talla: string }[]
+  >([]);
+  const [chatClienteNombre, setChatClienteNombre] = useState("");
+  const [chatClienteCiudad, setChatClienteCiudad] = useState("");
+  const [historialChat, setHistorialChat] = useState<MensajeChat[]>([
     {
       autor: "ia",
       texto:
-        "¡Qué más, parce! 👑 Soy Gilder, tu asesor de moda en Urban Street. Dime tu estatura o qué pinta estás buscando para darte la talla exacta según nuestro stock en vivo.",
+        "¡Qué más, parce! 👑 Soy Gilder, tu asesor personal de estilo en Urban Street. Cuéntame tu estatura, contextura, género o qué colores te gustan y te armo tu pinta con fotos reales de tienda y tu talla exacta en camisa o jean.",
     },
   ]);
 
@@ -192,6 +255,27 @@ export default function UrbanStreetPlatform() {
     setNotificacion(msg);
     setTimeout(() => setNotificacion(null), 5500);
   };
+
+  // Cargar carrito guardado en navegador
+  useEffect(() => {
+    try {
+      const guardado = localStorage.getItem("urban_street_carrito_v1");
+      if (guardado) {
+        const parsed = JSON.parse(guardado);
+        if (Array.isArray(parsed)) setCarrito(parsed);
+      }
+    } catch {
+      // ignorar si localStorage no está disponible
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("urban_street_carrito_v1", JSON.stringify(carrito));
+    } catch {
+      // ignorar
+    }
+  }, [carrito]);
 
   const sincronizarConRust = async () => {
     try {
@@ -206,12 +290,20 @@ export default function UrbanStreetPlatform() {
         setTallasSeleccionadas((prev) => {
           const copia = { ...prev };
           lista.forEach((p) => {
-            if (!copia[p.id]) {
-              const disp = Object.entries(p.tallas_stock).find(([, c]) => c > 0);
-              const prim = Object.keys(p.tallas_stock)[0];
+            const tallasOrd = obtenerTallasOrdenadas(p);
+            if (!copia[p.id] || !(copia[p.id] in p.tallas_stock)) {
+              const disp = tallasOrd.find(([, c]) => c > 0);
+              const prim = tallasOrd[0]?.[0];
               if (disp) copia[p.id] = disp[0];
               else if (prim) copia[p.id] = prim;
             }
+          });
+          return copia;
+        });
+        setCantidadesSeleccionadas((prev) => {
+          const copia = { ...prev };
+          lista.forEach((p) => {
+            if (!copia[p.id]) copia[p.id] = 1;
           });
           return copia;
         });
@@ -225,7 +317,6 @@ export default function UrbanStreetPlatform() {
 
   useEffect(() => {
     sincronizarConRust();
-
     const params = new URLSearchParams(window.location.search);
     const wompiTxId = params.get("id");
     if (wompiTxId) {
@@ -289,7 +380,17 @@ export default function UrbanStreetPlatform() {
     return () => clearTimeout(timer);
   }, [pais, departamento, ciudad, direccion, tipoEntrega]);
 
-  const agregarAlCarrito = (producto: Producto, tallaForzada?: string) => {
+  const cambiarCantidadCatalogo = (producto: Producto, delta: number) => {
+    const talla = tallasSeleccionadas[producto.id] || "";
+    const stockMax = producto.tallas_stock[talla] ?? 1;
+    setCantidadesSeleccionadas((prev) => {
+      const actual = prev[producto.id] || 1;
+      const nueva = Math.max(1, Math.min(stockMax > 0 ? stockMax : 1, actual + delta));
+      return { ...prev, [producto.id]: nueva };
+    });
+  };
+
+  const agregarAlCarrito = (producto: Producto, tallaForzada?: string, cantidadForzada?: number) => {
     const talla = tallaForzada || tallasSeleccionadas[producto.id];
     if (!talla) return;
     const stock = producto.tallas_stock[talla] ?? 0;
@@ -297,28 +398,53 @@ export default function UrbanStreetPlatform() {
       mostrarAviso(`❌ Agotado en talla ${talla}, parce.`);
       return;
     }
-
+    const cantAgregar = Math.max(1, Math.min(stock, cantidadForzada ?? cantidadesSeleccionadas[producto.id] ?? 1));
     const precioUnitario = producto.precio_descuento ?? producto.precio;
+
     setCarrito((prev) => {
       const idx = prev.findIndex((i) => i.producto.id === producto.id && i.talla === talla);
       if (idx > -1) {
         const copia = [...prev];
-        if (copia[idx].cantidad < stock) copia[idx].cantidad += 1;
-        else mostrarAviso(`⚠️ Solo quedan ${stock} unidades en talla ${talla}.`);
+        const nuevaCant = Math.min(stock, copia[idx].cantidad + cantAgregar);
+        if (copia[idx].cantidad + cantAgregar > stock) {
+          mostrarAviso(`⚠️ Máximo ${stock} unidades disponibles en talla ${talla}.`);
+        }
+        copia[idx] = { ...copia[idx], cantidad: nuevaCant };
         return copia;
       }
-      return [...prev, { producto, talla, cantidad: 1, precioUnitario }];
+      return [...prev, { producto, talla, cantidad: cantAgregar, precioUnitario }];
     });
     setCarritoAbierto(true);
+  };
+
+  const actualizarCantidadCarrito = (idx: number, delta: number) => {
+    setCarrito((prev) => {
+      const copia = [...prev];
+      const item = copia[idx];
+      if (!item) return prev;
+      const stockMax = item.producto.tallas_stock[item.talla] ?? 99;
+      const nueva = item.cantidad + delta;
+      if (nueva <= 0) {
+        copia.splice(idx, 1);
+        return copia;
+      }
+      if (nueva > stockMax) {
+        mostrarAviso(`⚠️ Solo quedan ${stockMax} unidades en talla ${item.talla}.`);
+        return prev;
+      }
+      copia[idx] = { ...item, cantidad: nueva };
+      return copia;
+    });
   };
 
   const apartar10Min = async (producto: Producto) => {
     const talla = tallasSeleccionadas[producto.id];
     if (!talla) return;
+    const cant = cantidadesSeleccionadas[producto.id] || 1;
     const res = await fetch(`${API_URL}/api/reservar`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ producto_id: producto.id, talla, cantidad: 1 }),
+      body: JSON.stringify({ producto_id: producto.id, talla, cantidad: cant }),
     });
     if (res.ok) {
       const reserva = await res.json();
@@ -327,12 +453,12 @@ export default function UrbanStreetPlatform() {
         {
           producto,
           talla,
-          cantidad: 1,
+          cantidad: cant,
           precioUnitario: producto.precio_descuento ?? producto.precio,
           reservaId: reserva.reserva_id,
         },
       ]);
-      mostrarAviso(`⏳ ¡De una! Talla ${talla} separada por 10 min (${reserva.reserva_id}).`);
+      mostrarAviso(`⏳ ¡De una! ${cant} unid. talla ${talla} separadas por 10 min (${reserva.reserva_id}).`);
       setCarritoAbierto(true);
       sincronizarConRust();
     } else {
@@ -346,33 +472,28 @@ export default function UrbanStreetPlatform() {
     reglaDescuento &&
     cuponInput.trim().length > 0 &&
     cuponInput.trim().toUpperCase() === reglaDescuento.codigo_cupon.toUpperCase();
-
   const aplicaPromoCarrito =
     reglaDescuento?.activa &&
     (cuponEsValido ||
       totalPrendasCarrito >= reglaDescuento.cantidad_minima_prendas ||
       subtotalCarrito >= reglaDescuento.monto_minimo_cop);
-
   const descuentoCarrito =
     aplicaPromoCarrito && reglaDescuento
       ? reglaDescuento.tipo_descuento === "MONTO_FIJO"
         ? Math.min(reglaDescuento.valor_descuento, subtotalCarrito)
         : Math.round((subtotalCarrito * reglaDescuento.valor_descuento) / 100)
       : 0;
-
   const envioEsGratis =
     reglaDescuento?.activa &&
     reglaDescuento.envio_gratis_desde_cop > 0 &&
     subtotalCarrito - descuentoCarrito >= reglaDescuento.envio_gratis_desde_cop &&
     !tipoEntrega.toLowerCase().includes("express");
-
   const valorDomicilioFinal = envioEsGratis ? 0 : cotizacionEnvio.valor_domicilio_cop;
   const totalConEnvio = subtotalCarrito - descuentoCarrito + valorDomicilioFinal;
 
   const procesarCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (carrito.length === 0) return;
-
     const res = await fetch(`${API_URL}/api/orden`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -396,14 +517,12 @@ export default function UrbanStreetPlatform() {
         cupon_aplicado: cuponInput || null,
       }),
     });
-
     if (res.ok) {
       const factura: FacturaAutomatica = await res.json();
       setCarrito([]);
       setCheckoutAbierto(false);
       setCarritoAbierto(false);
       sincronizarConRust();
-
       if (metodoPago === "CONTRAENTREGA") {
         setFacturaFinal(factura);
       } else if (metodoPago === "WOMPI") {
@@ -461,7 +580,6 @@ export default function UrbanStreetPlatform() {
       fd.append("ciudad", cvCiudad);
       fd.append("whatsapp", cvWhatsapp);
       fd.append("cv", cvArchivo);
-
       const res = await fetch(`${API_URL}/api/trabaja-con-nosotros`, { method: "POST", body: fd });
       if (res.ok) {
         const data = await res.json();
@@ -477,20 +595,98 @@ export default function UrbanStreetPlatform() {
     }
   };
 
+  const consultarGilderIA = async (consultaDirecta?: string) => {
+    const textoUsuario =
+      (consultaDirecta ?? mensajeIA).trim() ||
+      `Mido ${estatura}cm, contextura ${contexturaIA}${generoIA !== "Todos" ? `, género ${generoIA}` : ""}${
+        colorIA ? `, color ${colorIA}` : ""
+      }. Ármame una pinta.`;
+    setHistorialChat((prev) => [...prev, { autor: "user", texto: textoUsuario }]);
+    if (!consultaDirecta) setMensajeIA("");
+    setCargandoIA(true);
+
+    try {
+      const res = await fetch(`${API_URL}/api/bot/whatsapp-ia`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          telefono_cliente: "WEB",
+          mensaje: textoUsuario,
+          estatura_cm: parseInt(estatura, 10) || 175,
+          contextura: contexturaIA,
+          genero: generoIA,
+          color_preferido: colorIA,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setHistorialChat((prev) => [
+          ...prev,
+          {
+            autor: "ia",
+            texto: data.respuesta_texto,
+            productos: Array.isArray(data.productos_recomendados) ? data.productos_recomendados : [],
+            tallaCamisa: data.talla_camisa_sugerida || data.talla_sugerida || "M",
+            tallaJean: data.talla_jean_sugerida || "32",
+          },
+        ]);
+      }
+    } catch {
+      setHistorialChat((prev) => [
+        ...prev,
+        {
+          autor: "ia",
+          texto: "⚠️ Hubo un fallo de conexión con el servidor. Intenta de nuevo o escríbenos directo por WhatsApp.",
+        },
+      ]);
+    } finally {
+      setCargandoIA(false);
+    }
+  };
+
   const enviarMensajeIA = async (e: React.FormEvent) => {
     e.preventDefault();
-    const msg = mensajeIA.trim() || `Mido ${estatura}cm, recomiéndame una pinta`;
-    setHistorialChat((prev) => [...prev, { autor: "user", texto: msg }]);
-    setMensajeIA("");
-    const res = await fetch(`${API_URL}/api/bot/whatsapp-ia`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ telefono_cliente: "WEB", mensaje: msg, estatura_cm: parseInt(estatura) || 177 }),
+    await consultarGilderIA();
+  };
+
+  const togglePrendaOutfitChat = (producto: Producto, talla: string) => {
+    setOutfitChatSeleccionado((prev) => {
+      const existe = prev.some((x) => x.producto.id === producto.id);
+      if (existe) return prev.filter((x) => x.producto.id !== producto.id);
+      return [...prev, { producto, talla }];
     });
-    if (res.ok) {
-      const data = await res.json();
-      setHistorialChat((prev) => [...prev, { autor: "ia", texto: data.respuesta_texto }]);
-    }
+  };
+
+  const pasarOutfitChatABolsa = () => {
+    if (outfitChatSeleccionado.length === 0) return;
+    outfitChatSeleccionado.forEach(({ producto, talla }) => {
+      setTallasSeleccionadas((prev) => ({ ...prev, [producto.id]: talla }));
+      agregarAlCarrito(producto, talla, 1);
+    });
+    mostrarAviso(`👑 ¡Pinta de ${outfitChatSeleccionado.length} prenda(s) agregada a tu bolsa!`);
+    setOutfitChatSeleccionado([]);
+    setChatAbierto(false);
+  };
+
+  const generarEnlaceWhatsAppOutfit = () => {
+    const nombre = chatClienteNombre.trim() || "Cliente Web";
+    const ciudadDestino = chatClienteCiudad.trim() || "Colombia";
+    const detallePrendas = outfitChatSeleccionado
+      .map(
+        ({ producto, talla }, idx) =>
+          `${idx + 1}. *${producto.nombre}* (${producto.categoria} - ${producto.genero}) | Talla: *${talla}* | $${(
+            producto.precio_descuento ?? producto.precio
+          ).toLocaleString("es-CO")} COP`
+      )
+      .join("\n");
+    const totalOutfit = outfitChatSeleccionado.reduce(
+      (acc, x) => acc + (x.producto.precio_descuento ?? x.producto.precio),
+      0
+    );
+    const mensaje = `¡Hola Urban Street! 👑 Vengo asesorado por *Gilder IA*.\n\n👤 *Nombre:* ${nombre}\n📍 *Ciudad:* ${ciudadDestino}\n📏 *Perfil:* Estatura ${estatura}cm • Contextura ${contexturaIA}\n\n🛍️ *Prendas seleccionadas para mi pinta:*\n${detallePrendas}\n\n💰 *Total estimado prendas:* $${totalOutfit.toLocaleString(
+      "es-CO"
+    )} COP\n\n¿Me ayudas a confirmar disponibilidad y envío?`;
+    return `https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(mensaje)}`;
   };
 
   const manejarMovimientoZoom = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -511,27 +707,27 @@ export default function UrbanStreetPlatform() {
 
   return (
     <div className="min-h-screen bg-[#09090B] text-white">
-      <div className="bg-gradient-to-r from-purple-950 via-purple-600 to-purple-950 text-center text-[11px] sm:text-xs font-extrabold tracking-[0.16em] py-2 px-4 uppercase">
+      <div className="bg-gradient-to-r from-purple-950 via-purple-600 to-purple-950 text-center text-[10px] sm:text-xs font-extrabold tracking-[0.14em] sm:tracking-[0.16em] py-2 px-3 uppercase">
         ⚡ NUEVA COLECCIÓN • DESPACHOS DESDE BOGOTÁ D.C. A TODA COLOMBIA • PAGOS SEGUROS CON WOMPI ⚡
       </div>
 
       {notificacion && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-[#141418] border border-purple-500 text-purple-200 px-5 py-3 rounded-full shadow-2xl text-xs sm:text-sm font-bold flex items-center gap-3">
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92vw] sm:w-auto max-w-lg bg-[#141418] border border-purple-500 text-purple-200 px-4 py-3 rounded-2xl sm:rounded-full shadow-2xl text-xs sm:text-sm font-bold flex items-center justify-between gap-3">
           <span>{notificacion}</span>
-          <button onClick={() => setNotificacion(null)}>✕</button>
+          <button onClick={() => setNotificacion(null)} className="shrink-0">✕</button>
         </div>
       )}
 
       {/* Navbar */}
       <header className="sticky top-0 z-40 bg-[#09090B]/95 backdrop-blur border-b border-zinc-800/80">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 sm:h-20 flex items-center justify-between gap-4">
-          <a href="#" className="flex items-center gap-2.5">
-            <span className="text-2xl">👑</span>
-            <div className="leading-none">
-              <span className="block text-lg sm:text-xl font-black uppercase italic tracking-wider">
+        <div className="max-w-7xl mx-auto px-3 sm:px-6 h-16 sm:h-20 flex items-center justify-between gap-2 sm:gap-4">
+          <a href="#" className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <span className="text-xl sm:text-2xl shrink-0">👑</span>
+            <div className="leading-none truncate">
+              <span className="block text-base sm:text-xl font-black uppercase italic tracking-wider truncate">
                 URBAN <span className="text-purple-500">STREET</span>
               </span>
-              <span className="text-[9px] tracking-[0.25em] text-zinc-500 uppercase font-bold">
+              <span className="text-[8px] sm:text-[9px] tracking-[0.2em] sm:tracking-[0.25em] text-zinc-500 uppercase font-bold block truncate">
                 Bogotá D.C. • Estatus Streetwear
               </span>
             </div>
@@ -555,7 +751,7 @@ export default function UrbanStreetPlatform() {
             </button>
           </nav>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <input
               type="text"
               placeholder="🔍 Buscar..."
@@ -565,19 +761,36 @@ export default function UrbanStreetPlatform() {
             />
             <a
               href="/admin"
-              className="text-[11px] font-bold uppercase border border-zinc-700 hover:border-purple-500 bg-zinc-900 px-3 py-2 rounded-lg transition"
+              className="text-[11px] font-bold uppercase border border-zinc-700 hover:border-purple-500 bg-zinc-900 px-2.5 sm:px-3 py-2 rounded-lg transition"
             >
               Staff
             </a>
             <button
               onClick={() => setCarritoAbierto(true)}
-              className="bg-purple-600 hover:bg-purple-500 text-xs font-extrabold uppercase px-3.5 py-2 rounded-lg flex items-center gap-2 shadow-lg shadow-purple-700/30 transition"
+              className="bg-purple-600 hover:bg-purple-500 text-xs font-extrabold uppercase px-3 sm:px-3.5 py-2 rounded-lg flex items-center gap-1.5 sm:gap-2 shadow-lg shadow-purple-700/30 transition"
             >
               <span>🛒</span>
               <span className="hidden sm:inline">Mi Bolsa</span>
               <span className="bg-black/40 px-1.5 py-0.5 rounded">{totalPrendasCarrito}</span>
             </button>
           </div>
+        </div>
+
+        {/* Barra de búsqueda rápida en celular */}
+        <div className="md:hidden px-3 pb-2.5 flex items-center gap-2">
+          <input
+            type="text"
+            placeholder="🔍 Buscar hoodies, jeans, camisas..."
+            value={busqueda}
+            onChange={(e) => setBusqueda(e.target.value)}
+            className="flex-1 bg-zinc-900 border border-zinc-800 focus:border-purple-500 rounded-lg px-3 py-1.5 text-xs"
+          />
+          <button
+            onClick={() => setTablaTallasAbierta(true)}
+            className="bg-zinc-900 border border-zinc-700 text-purple-300 text-[10px] font-extrabold uppercase px-2.5 py-1.5 rounded-lg shrink-0"
+          >
+            📏 Tallas
+          </button>
         </div>
       </header>
 
@@ -587,25 +800,30 @@ export default function UrbanStreetPlatform() {
           id="nueva-coleccion"
           className="relative overflow-hidden border-b border-zinc-900 bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] from-purple-900/35 via-[#09090B] to-[#09090B]"
         >
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 sm:py-20 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-            <div className="lg:col-span-6 space-y-5">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 sm:py-20 grid grid-cols-1 lg:grid-cols-12 gap-7 sm:gap-8 items-center">
+            <div className="lg:col-span-6 space-y-4 sm:space-y-5">
               <div className="flex flex-wrap gap-2">
                 {coleccion.etiquetas.map((tag, i) => (
                   <span
                     key={i}
-                    className="bg-purple-600/20 border border-purple-500/50 text-purple-300 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-[0.18em] px-3 py-1 rounded-full"
+                    className="bg-purple-600/20 border border-purple-500/50 text-purple-300 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-[0.16em] px-3 py-1 rounded-full"
                   >
                     ⚡ {tag}
                   </span>
                 ))}
               </div>
-              <p className="text-xs font-bold uppercase tracking-[0.25em] text-purple-400">{coleccion.subtitulo}</p>
-              <h1 style={{ color: coleccion.color_texto }} className={`text-4xl sm:text-6xl uppercase leading-[0.96] ${coleccion.tipografia}`}>
+              <p className="text-[11px] sm:text-xs font-bold uppercase tracking-[0.22em] text-purple-400">
+                {coleccion.subtitulo}
+              </p>
+              <h1
+                style={{ color: coleccion.color_texto }}
+                className={`text-3xl sm:text-6xl uppercase leading-[0.98] ${coleccion.tipografia}`}
+              >
                 {coleccion.titulo}
               </h1>
               <p className="text-zinc-300 text-sm sm:text-base max-w-xl leading-relaxed">{coleccion.descripcion}</p>
               {!countdown.lanzada ? (
-                <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-5 max-w-md space-y-3">
+                <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-4 sm:p-5 max-w-md space-y-3">
                   <span className="text-xs font-extrabold uppercase tracking-widest text-purple-400 block">
                     ⏳ Lanzamiento Oficial en:
                   </span>
@@ -617,31 +835,49 @@ export default function UrbanStreetPlatform() {
                       { l: "SEG", v: countdown.seg },
                     ].map((c) => (
                       <div key={c.l} className="bg-zinc-950 border border-zinc-800 rounded-xl py-2.5">
-                        <span className="block text-2xl font-black font-mono text-white">{String(c.v).padStart(2, "0")}</span>
+                        <span className="block text-xl sm:text-2xl font-black font-mono text-white">
+                          {String(c.v).padStart(2, "0")}
+                        </span>
                         <span className="text-[10px] font-bold text-purple-400">{c.l}</span>
                       </div>
                     ))}
                   </div>
                 </div>
               ) : (
-                <div className="flex flex-wrap gap-3 pt-2">
-                  <a href="#catalogo" className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase tracking-widest text-xs px-7 py-4 rounded-xl transition shadow-xl shadow-purple-700/30">
+                <div className="flex flex-col sm:flex-row flex-wrap gap-3 pt-2">
+                  <a
+                    href="#catalogo"
+                    className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase tracking-widest text-xs px-7 py-4 rounded-xl transition shadow-xl shadow-purple-700/30 text-center"
+                  >
                     Comprar Nueva Colección
                   </a>
-                  <a href="#arma-pinta" className="bg-zinc-900 hover:bg-zinc-800 border border-purple-500/50 text-white font-extrabold uppercase tracking-widest text-xs px-6 py-4 rounded-xl transition">
+                  <a
+                    href="#arma-pinta"
+                    className="bg-zinc-900 hover:bg-zinc-800 border border-purple-500/50 text-white font-extrabold uppercase tracking-widest text-xs px-6 py-4 rounded-xl transition text-center"
+                  >
                     🔥 Armar mi Pinta
                   </a>
                 </div>
               )}
             </div>
-
             <div className="lg:col-span-6">
-              <div className="relative rounded-2xl overflow-hidden border border-purple-500/40 bg-[#121216] shadow-2xl shadow-purple-950/40 min-h-[300px] sm:min-h-[380px] flex items-center justify-center">
+              <div className="relative rounded-2xl overflow-hidden border border-purple-500/40 bg-[#121216] shadow-2xl shadow-purple-950/40 min-h-[260px] sm:min-h-[380px] flex items-center justify-center">
                 {countdown.lanzada && coleccion.media_url ? (
                   coleccion.media_tipo === "video" ? (
-                    <video src={coleccion.media_url} autoPlay loop muted playsInline className="w-full h-auto max-h-[460px] object-contain" />
+                    <video
+                      src={coleccion.media_url}
+                      autoPlay
+                      loop
+                      muted
+                      playsInline
+                      className="w-full h-auto max-h-[460px] object-contain"
+                    />
                   ) : (
-                    <img src={coleccion.media_url} alt={coleccion.titulo} className="w-full h-auto max-h-[460px] object-contain" />
+                    <img
+                      src={coleccion.media_url}
+                      alt={coleccion.titulo}
+                      className="w-full h-auto max-h-[460px] object-contain"
+                    />
                   )
                 ) : (
                   <div className="p-8 text-center space-y-3">
@@ -661,26 +897,33 @@ export default function UrbanStreetPlatform() {
         </section>
       )}
 
-      {/* CATÁLOGO PRINCIPAL CON FOTOS EN TAMAÑO ORIGINAL Y MODAL FLOTANTE CON ZOOM */}
-      <section id="catalogo" className="max-w-7xl mx-auto px-4 sm:px-6 py-12">
-        <div className="flex flex-wrap items-center justify-between gap-4 mb-8">
+      {/* CATÁLOGO PRINCIPAL */}
+      <section id="catalogo" className="max-w-7xl mx-auto px-4 sm:px-6 py-10 sm:py-12">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-8">
           <div>
             <h2 className="text-2xl sm:text-3xl font-black uppercase">Catálogo Oficial</h2>
-            <div className="flex items-center gap-3 mt-1">
-              <span className="text-xs text-zinc-400">Haz clic en cualquier fotografía para abrir vista ampliada con zoom</span>
-              <button onClick={() => setTablaTallasAbierta(true)} className="text-xs text-purple-400 hover:text-purple-300 font-bold underline">
-                📏 Tabla de Tallas USA / Colombia
+            <div className="flex flex-wrap items-center gap-3 mt-1">
+              <span className="text-xs text-zinc-400">
+                Toca cualquier prenda para ampliarla con zoom y elegir tus unidades
+              </span>
+              <button
+                onClick={() => setTablaTallasAbierta(true)}
+                className="text-xs text-purple-400 hover:text-purple-300 font-bold underline"
+              >
+                📏 Guía Tallas Camisas y Jeans (USA / COL)
               </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-1.5 sm:gap-2">
             {["Todos", "Unisex", "Hombre", "Mujer"].map((gen) => (
               <button
                 key={gen}
                 onClick={() => setGeneroFiltro(gen)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold uppercase ${
-                  generoFiltro === gen ? "bg-zinc-200 text-black" : "bg-zinc-900 text-zinc-400 border border-zinc-800"
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold uppercase transition ${
+                  generoFiltro === gen
+                    ? "bg-zinc-200 text-black"
+                    : "bg-zinc-900 text-zinc-400 border border-zinc-800"
                 }`}
               >
                 {gen}
@@ -694,7 +937,9 @@ export default function UrbanStreetPlatform() {
                   setSoloOfertas(false);
                 }}
                 className={`px-3.5 py-1.5 rounded-lg text-xs font-bold uppercase transition ${
-                  categoriaActiva === cat && !soloOfertas ? "bg-purple-600 text-white" : "bg-zinc-900 text-zinc-400 border border-zinc-800"
+                  categoriaActiva === cat && !soloOfertas
+                    ? "bg-purple-600 text-white"
+                    : "bg-zinc-900 text-zinc-400 border border-zinc-800"
                 }`}
               >
                 {cat}
@@ -703,7 +948,9 @@ export default function UrbanStreetPlatform() {
             <button
               onClick={() => setSoloOfertas(!soloOfertas)}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-bold uppercase transition ${
-                soloOfertas ? "bg-rose-600 text-white" : "bg-zinc-900 text-rose-400 border border-rose-500/30"
+                soloOfertas
+                  ? "bg-rose-600 text-white"
+                  : "bg-zinc-900 text-rose-400 border border-rose-500/30"
               }`}
             >
               🔥 Ofertas
@@ -711,27 +958,34 @@ export default function UrbanStreetPlatform() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-7 items-start">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7 items-start">
           {productosFiltrados.map((prod) => {
-            const tallaActual = tallasSeleccionadas[prod.id] || "";
+            const tallasOrdenadas = obtenerTallasOrdenadas(prod);
+            const tallaActual = tallasSeleccionadas[prod.id] || tallasOrdenadas[0]?.[0] || "";
             const stockTalla = prod.tallas_stock[tallaActual] ?? 0;
             const stockTotalProducto = Object.values(prod.tallas_stock).reduce((a, b) => a + b, 0);
             const precioFinal = prod.precio_descuento ?? prod.precio;
+            const cantidadActual = cantidadesSeleccionadas[prod.id] || 1;
+            const esJean = esPrendaJean(prod.categoria, prod.nombre);
 
             return (
-              <div key={prod.id} className="bg-[#121216] border border-zinc-800 hover:border-purple-500/70 rounded-2xl overflow-hidden flex flex-col justify-between transition group">
+              <div
+                key={prod.id}
+                className="bg-[#121216] border border-zinc-800 hover:border-purple-500/70 rounded-2xl overflow-hidden flex flex-col justify-between transition group"
+              >
                 <div>
-                  {/* Contenedor que respeta la proporción y tamaño original de la fotografía */}
                   <div
                     onClick={() => {
                       setProductoZoomModal(prod);
                       setZoomActivo(false);
                     }}
-                    className="relative bg-zinc-950 flex items-center justify-center overflow-hidden cursor-zoom-in min-h-[260px]"
+                    className="relative bg-zinc-950 flex items-center justify-center overflow-hidden cursor-zoom-in min-h-[250px] sm:min-h-[270px]"
                   >
                     <div className="absolute top-3 left-3 z-10 flex flex-col gap-1">
                       {prod.es_drop_exclusivo && (
-                        <span className="bg-purple-600 text-[10px] font-black uppercase px-2.5 py-1 rounded shadow">Drop Top</span>
+                        <span className="bg-purple-600 text-[10px] font-black uppercase px-2.5 py-1 rounded shadow">
+                          Drop Top
+                        </span>
                       )}
                       {prod.ultimas_unidades && stockTotalProducto > 0 && (
                         <span className="bg-amber-500 text-black text-[10px] font-black uppercase px-2.5 py-1 rounded shadow">
@@ -744,12 +998,12 @@ export default function UrbanStreetPlatform() {
                         </span>
                       )}
                       <span className="bg-black/75 border border-zinc-700 text-[10px] font-bold uppercase px-2 py-0.5 rounded w-fit">
-                        {prod.genero}
+                        {prod.genero} • {esJean ? "Talla Jean" : "Talla Camisa"}
                       </span>
                     </div>
 
                     <span className="absolute bottom-3 right-3 z-10 bg-black/80 border border-purple-500/50 text-purple-300 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full">
-                      🔍 Ampliar / Zoom
+                      🔍 Zoom
                     </span>
 
                     {prod.precio_descuento && (
@@ -762,48 +1016,60 @@ export default function UrbanStreetPlatform() {
                       <img
                         src={prod.imagen_url}
                         alt={prod.nombre}
-                        className="w-full h-auto max-h-[460px] object-contain mx-auto group-hover:scale-[1.03] transition duration-300"
+                        className="w-full h-auto max-h-[440px] object-contain mx-auto group-hover:scale-[1.03] transition duration-300"
                       />
                     ) : (
                       <div className="text-center p-10">
-                        <span className="text-6xl block mb-2">{prod.categoria.toLowerCase().includes("cargo") ? "👖" : "🧥"}</span>
-                        <span className="text-xs font-extrabold uppercase tracking-widest text-purple-400">{prod.categoria}</span>
+                        <span className="text-6xl block mb-2">{esJean ? "👖" : "🧥"}</span>
+                        <span className="text-xs font-extrabold uppercase tracking-widest text-purple-400">
+                          {prod.categoria}
+                        </span>
                       </div>
                     )}
                   </div>
 
-                  <div className="p-5 space-y-4">
+                  <div className="p-4 sm:p-5 space-y-4">
                     <div>
                       <h3
                         onClick={() => {
                           setProductoZoomModal(prod);
                           setZoomActivo(false);
                         }}
-                        className="font-extrabold text-lg hover:text-purple-400 cursor-pointer transition"
+                        className="font-extrabold text-base sm:text-lg hover:text-purple-400 cursor-pointer transition"
                       >
                         {prod.nombre}
                       </h3>
                       <div className="flex items-baseline gap-2.5 mt-1">
-                        <span className="text-xl font-black text-purple-400">${precioFinal.toLocaleString("es-CO")} COP</span>
+                        <span className="text-lg sm:text-xl font-black text-purple-400">
+                          ${precioFinal.toLocaleString("es-CO")} COP
+                        </span>
                         {prod.precio_descuento && (
-                          <span className="text-xs text-zinc-500 line-through">${prod.precio.toLocaleString("es-CO")}</span>
+                          <span className="text-xs text-zinc-500 line-through">
+                            ${prod.precio.toLocaleString("es-CO")}
+                          </span>
                         )}
                       </div>
                     </div>
 
+                    {/* Selector de Tallas según tipo de prenda */}
                     <div>
                       <div className="flex justify-between text-xs mb-2">
-                        <span className="text-zinc-400">Talla ({prod.genero}):</span>
+                        <span className="text-zinc-400">
+                          {esJean ? `Talla Jean (${prod.genero}):` : `Talla Camisa/Hoodie (${prod.genero}):`}
+                        </span>
                         <span className={stockTalla > 0 ? "text-emerald-400 font-bold" : "text-rose-500 font-bold"}>
                           {stockTalla > 0 ? `${stockTalla} disponibles` : "Agotado"}
                         </span>
                       </div>
                       <div className="flex flex-wrap gap-1.5">
-                        {Object.entries(prod.tallas_stock).map(([t, cant]) => (
+                        {tallasOrdenadas.map(([t, cant]) => (
                           <button
                             key={t}
-                            onClick={() => setTallasSeleccionadas((prev) => ({ ...prev, [prod.id]: t }))}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-extrabold border transition ${
+                            onClick={() => {
+                              setTallasSeleccionadas((prev) => ({ ...prev, [prod.id]: t }));
+                              setCantidadesSeleccionadas((prev) => ({ ...prev, [prod.id]: 1 }));
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-extrabold border transition ${
                               tallaActual === t
                                 ? "bg-purple-600 border-purple-500 text-white"
                                 : cant > 0
@@ -816,25 +1082,55 @@ export default function UrbanStreetPlatform() {
                         ))}
                       </div>
                     </div>
+
+                    {/* Selector de Cantidad antes de agregar */}
+                    {stockTalla > 0 && (
+                      <div className="flex items-center justify-between bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2">
+                        <span className="text-xs font-bold text-zinc-400">Cantidad a llevar:</span>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => cambiarCantidadCatalogo(prod, -1)}
+                            disabled={cantidadActual <= 1}
+                            className="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-700 hover:border-purple-500 disabled:opacity-40 font-black text-sm flex items-center justify-center"
+                          >
+                            −
+                          </button>
+                          <span className="w-7 text-center text-sm font-black text-white">
+                            {cantidadActual}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => cambiarCantidadCatalogo(prod, 1)}
+                            disabled={cantidadActual >= stockTalla}
+                            className="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-700 hover:border-purple-500 disabled:opacity-40 font-black text-sm flex items-center justify-center"
+                          >
+                            +
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="p-5 pt-0 space-y-2">
+                <div className="p-4 sm:p-5 pt-0 space-y-2">
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       disabled={stockTalla === 0}
                       onClick={() => agregarAlCarrito(prod)}
                       className="bg-purple-600 hover:bg-purple-500 disabled:bg-zinc-800 disabled:text-zinc-500 text-white text-xs font-extrabold uppercase py-3 rounded-lg transition"
                     >
-                      + Llevar Prenda
+                      + Agregar ({cantidadActual})
                     </button>
                     <a
                       href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
-                        `¡Qué más Urban Street! 👑 Me interesa *${prod.nombre}* (${prod.genero}) en talla *${tallaActual}* ($${precioFinal.toLocaleString("es-CO")} COP).`
+                        `¡Qué más Urban Street! 👑 Me interesa *${prod.nombre}* (${prod.genero}) en talla *${tallaActual}* (Cantidad: ${cantidadActual} unid. - $${(
+                          precioFinal * cantidadActual
+                        ).toLocaleString("es-CO")} COP).`
                       )}`}
                       target="_blank"
                       rel="noreferrer"
-                      className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold uppercase py-3 rounded-lg text-center transition"
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold uppercase py-3 rounded-lg text-center transition flex items-center justify-center gap-1"
                     >
                       💬 WhatsApp
                     </a>
@@ -844,7 +1140,7 @@ export default function UrbanStreetPlatform() {
                     onClick={() => apartar10Min(prod)}
                     className="w-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 hover:border-purple-500 disabled:opacity-40 text-zinc-300 text-[11px] font-bold uppercase py-2 rounded-lg transition"
                   >
-                    ⏳ Separar Talla 10 Minutos
+                    ⏳ Separar Talla 10 Minutos ({cantidadActual} unid.)
                   </button>
                 </div>
               </div>
@@ -855,9 +1151,9 @@ export default function UrbanStreetPlatform() {
 
       {/* MODAL FLOTANTE CON ZOOM INTERACTIVO */}
       {productoZoomModal && (
-        <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
           <div className="bg-[#141418] border border-purple-500/60 rounded-2xl max-w-4xl w-full overflow-hidden grid grid-cols-1 md:grid-cols-12 shadow-2xl max-h-[92vh] overflow-y-auto">
-            <div className="md:col-span-7 relative bg-zinc-950 flex items-center justify-center min-h-[340px] md:min-h-[500px] overflow-hidden select-none">
+            <div className="md:col-span-7 relative bg-zinc-950 flex items-center justify-center min-h-[300px] md:min-h-[500px] overflow-hidden select-none">
               <div
                 onMouseMove={manejarMovimientoZoom}
                 onMouseEnter={() => setZoomActivo(true)}
@@ -874,12 +1170,16 @@ export default function UrbanStreetPlatform() {
                         ? { transform: "scale(2.2)", transformOrigin: `${zoomCoords.x}% ${zoomCoords.y}%` }
                         : { transform: "scale(1)" }
                     }
-                    className="w-full h-auto max-h-[480px] object-contain transition-transform duration-150 ease-out"
+                    className="w-full h-auto max-h-[460px] object-contain transition-transform duration-150 ease-out"
                   />
                 ) : (
                   <div className="text-center p-10">
-                    <span className="text-8xl block mb-3">{productoZoomModal.categoria.toLowerCase().includes("cargo") ? "👖" : "🧥"}</span>
-                    <p className="text-xs text-purple-400 font-bold uppercase">Vista Previa {productoZoomModal.categoria}</p>
+                    <span className="text-8xl block mb-3">
+                      {esPrendaJean(productoZoomModal.categoria, productoZoomModal.nombre) ? "👖" : "🧥"}
+                    </span>
+                    <p className="text-xs text-purple-400 font-bold uppercase">
+                      Vista Previa {productoZoomModal.categoria}
+                    </p>
                   </div>
                 )}
               </div>
@@ -892,14 +1192,16 @@ export default function UrbanStreetPlatform() {
               </button>
             </div>
 
-            <div className="md:col-span-5 p-6 flex flex-col justify-between space-y-5">
+            <div className="md:col-span-5 p-5 sm:p-6 flex flex-col justify-between space-y-5">
               <div className="space-y-4">
                 <div className="flex justify-between items-start gap-2">
                   <div>
                     <span className="text-[10px] font-black uppercase tracking-widest text-purple-400">
                       {productoZoomModal.categoria} • {productoZoomModal.genero}
                     </span>
-                    <h3 className="text-2xl font-black uppercase mt-1">{productoZoomModal.nombre}</h3>
+                    <h3 className="text-xl sm:text-2xl font-black uppercase mt-1">
+                      {productoZoomModal.nombre}
+                    </h3>
                     {productoZoomModal.ultimas_unidades && (
                       <span className="inline-block mt-1 bg-amber-500 text-black text-[10px] font-black uppercase px-2.5 py-0.5 rounded">
                         🔥 Últimas Unidades
@@ -908,7 +1210,7 @@ export default function UrbanStreetPlatform() {
                   </div>
                   <button
                     onClick={() => setProductoZoomModal(null)}
-                    className="bg-zinc-900 hover:bg-zinc-800 w-8 h-8 rounded-full flex items-center justify-center text-zinc-400 hover:text-white"
+                    className="bg-zinc-900 hover:bg-zinc-800 w-8 h-8 rounded-full flex items-center justify-center text-zinc-400 hover:text-white shrink-0"
                   >
                     ✕
                   </button>
@@ -919,7 +1221,9 @@ export default function UrbanStreetPlatform() {
                     ${(productoZoomModal.precio_descuento ?? productoZoomModal.precio).toLocaleString("es-CO")} COP
                   </span>
                   {productoZoomModal.precio_descuento && (
-                    <span className="text-sm text-zinc-500 line-through">${productoZoomModal.precio.toLocaleString("es-CO")}</span>
+                    <span className="text-sm text-zinc-500 line-through">
+                      ${productoZoomModal.precio.toLocaleString("es-CO")}
+                    </span>
                   )}
                 </div>
 
@@ -929,7 +1233,11 @@ export default function UrbanStreetPlatform() {
 
                 <div>
                   <div className="flex justify-between text-xs mb-2">
-                    <span className="font-bold text-zinc-300">Selecciona tu talla:</span>
+                    <span className="font-bold text-zinc-300">
+                      {esPrendaJean(productoZoomModal.categoria, productoZoomModal.nombre)
+                        ? "Selecciona talla de Jean:"
+                        : "Selecciona talla de Camisa/Hoodie:"}
+                    </span>
                     <button
                       onClick={() => {
                         setProductoZoomModal(null);
@@ -941,12 +1249,15 @@ export default function UrbanStreetPlatform() {
                     </button>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {Object.entries(productoZoomModal.tallas_stock).map(([t, cant]) => {
+                    {obtenerTallasOrdenadas(productoZoomModal).map(([t, cant]) => {
                       const sel = tallasSeleccionadas[productoZoomModal.id] === t;
                       return (
                         <button
                           key={t}
-                          onClick={() => setTallasSeleccionadas((prev) => ({ ...prev, [productoZoomModal.id]: t }))}
+                          onClick={() => {
+                            setTallasSeleccionadas((prev) => ({ ...prev, [productoZoomModal.id]: t }));
+                            setCantidadesSeleccionadas((prev) => ({ ...prev, [productoZoomModal.id]: 1 }));
+                          }}
                           className={`px-3 py-1.5 rounded-lg text-xs font-extrabold border transition ${
                             sel
                               ? "bg-purple-600 border-purple-400 text-white"
@@ -955,12 +1266,38 @@ export default function UrbanStreetPlatform() {
                               : "bg-zinc-950 border-zinc-800 text-zinc-600 line-through"
                           }`}
                         >
-                          {t} ({cant})
+                          {t} ({cant} disp.)
                         </button>
                       );
                     })}
                   </div>
                 </div>
+
+                {/* Cantidad en modal */}
+                {(productoZoomModal.tallas_stock[tallasSeleccionadas[productoZoomModal.id]] ?? 0) > 0 && (
+                  <div className="flex items-center justify-between bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2">
+                    <span className="text-xs font-bold text-zinc-300">Unidades:</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => cambiarCantidadCatalogo(productoZoomModal, -1)}
+                        className="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-700 font-black"
+                      >
+                        −
+                      </button>
+                      <span className="w-7 text-center text-sm font-black">
+                        {cantidadesSeleccionadas[productoZoomModal.id] || 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => cambiarCantidadCatalogo(productoZoomModal, 1)}
+                        className="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-700 font-black"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2.5 pt-4 border-t border-zinc-800">
@@ -972,11 +1309,13 @@ export default function UrbanStreetPlatform() {
                   }}
                   className="w-full bg-purple-600 hover:bg-purple-500 disabled:bg-zinc-800 text-white font-extrabold uppercase text-xs py-3.5 rounded-xl transition"
                 >
-                  🛒 Agregar a mi Bolsa
+                  🛒 Agregar {cantidadesSeleccionadas[productoZoomModal.id] || 1} a mi Bolsa
                 </button>
                 <a
                   href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
-                    `¡Qué más Urban Street! 👑 Quiero pedir *${productoZoomModal.nombre}* en talla *${tallasSeleccionadas[productoZoomModal.id]}*.`
+                    `¡Qué más Urban Street! 👑 Quiero pedir *${productoZoomModal.nombre}* en talla *${
+                      tallasSeleccionadas[productoZoomModal.id]
+                    }* (Cantidad: ${cantidadesSeleccionadas[productoZoomModal.id] || 1}).`
                   )}`}
                   target="_blank"
                   rel="noreferrer"
@@ -991,18 +1330,24 @@ export default function UrbanStreetPlatform() {
       )}
 
       {/* ARMA TU PINTA */}
-      <section id="arma-pinta" className="max-w-7xl mx-auto px-4 sm:px-6 py-14 border-t border-zinc-900">
-        <div className="bg-gradient-to-br from-[#141418] via-[#1b122b] to-[#121216] border border-purple-500/40 rounded-2xl p-6 sm:p-10 space-y-6">
+      <section id="arma-pinta" className="max-w-7xl mx-auto px-4 sm:px-6 py-12 sm:py-14 border-t border-zinc-900">
+        <div className="bg-gradient-to-br from-[#141418] via-[#1b122b] to-[#121216] border border-purple-500/40 rounded-2xl p-5 sm:p-10 space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <span className="text-xs font-extrabold uppercase tracking-[0.2em] text-purple-400">Beneficios Exclusivos</span>
+              <span className="text-xs font-extrabold uppercase tracking-[0.2em] text-purple-400">
+                Beneficios Exclusivos
+              </span>
               <h2 className="text-2xl sm:text-4xl font-black uppercase mt-1">Arma tu Pinta o Combo</h2>
-              {reglaDescuento?.activa && <p className="text-xs sm:text-sm text-emerald-400 font-bold mt-1">🎁 {reglaDescuento.mensaje_promo}</p>}
+              {reglaDescuento?.activa && (
+                <p className="text-xs sm:text-sm text-emerald-400 font-bold mt-1">
+                  🎁 {reglaDescuento.mensaje_promo}
+                </p>
+              )}
             </div>
-            <div className="flex bg-zinc-950 border border-zinc-800 p-1 rounded-xl">
+            <div className="flex bg-zinc-950 border border-zinc-800 p-1 rounded-xl w-full sm:w-auto">
               <button
                 onClick={() => setModoOutfit("catalogo")}
-                className={`px-4 py-2 rounded-lg text-xs font-extrabold uppercase transition ${
+                className={`flex-1 sm:flex-none px-4 py-2 rounded-lg text-xs font-extrabold uppercase transition ${
                   modoOutfit === "catalogo" ? "bg-purple-600 text-white" : "text-zinc-400"
                 }`}
               >
@@ -1010,11 +1355,11 @@ export default function UrbanStreetPlatform() {
               </button>
               <button
                 onClick={() => setModoOutfit("carrito")}
-                className={`px-4 py-2 rounded-lg text-xs font-extrabold uppercase transition ${
+                className={`flex-1 sm:flex-none px-4 py-2 rounded-lg text-xs font-extrabold uppercase transition ${
                   modoOutfit === "carrito" ? "bg-purple-600 text-white" : "text-zinc-400"
                 }`}
               >
-                Prendas en mi Bolsa ({totalPrendasCarrito})
+                Mi Bolsa ({totalPrendasCarrito})
               </button>
             </div>
           </div>
@@ -1028,36 +1373,52 @@ export default function UrbanStreetPlatform() {
                     <div
                       key={p.id}
                       onClick={() =>
-                        setSeleccionComboIds((prev) => (prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id]))
+                        setSeleccionComboIds((prev) =>
+                          prev.includes(p.id) ? prev.filter((x) => x !== p.id) : [...prev, p.id]
+                        )
                       }
                       className={`cursor-pointer p-4 rounded-xl border transition flex items-center justify-between gap-3 ${
-                        marcado ? "bg-purple-950/50 border-purple-500" : "bg-zinc-950/80 border-zinc-800 hover:border-zinc-600"
+                        marcado
+                          ? "bg-purple-950/50 border-purple-500"
+                          : "bg-zinc-950/80 border-zinc-800 hover:border-zinc-600"
                       }`}
                     >
                       <div>
-                        <span className="text-[10px] font-bold uppercase text-purple-400">{p.categoria} • {p.genero}</span>
+                        <span className="text-[10px] font-bold uppercase text-purple-400">
+                          {p.categoria} • {p.genero}
+                        </span>
                         <h4 className="font-bold text-sm">{p.nombre}</h4>
                         <p className="text-xs text-zinc-300 font-bold mt-0.5">
-                          ${(p.precio_descuento ?? p.precio).toLocaleString("es-CO")} COP • Talla {tallasSeleccionadas[p.id]}
+                          ${(p.precio_descuento ?? p.precio).toLocaleString("es-CO")} COP • Talla{" "}
+                          {tallasSeleccionadas[p.id]}
                         </p>
                       </div>
-                      <div className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black ${marcado ? "bg-purple-600 text-white" : "border border-zinc-600 text-transparent"}`}>
+                      <div
+                        className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
+                          marcado ? "bg-purple-600 text-white" : "border border-zinc-600 text-transparent"
+                        }`}
+                      >
                         ✓
                       </div>
                     </div>
                   );
                 })}
               </div>
+
               {seleccionComboIds.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-4 bg-black/50 border border-purple-500/30 p-4 rounded-xl">
-                  <span className="text-sm font-bold">Seleccionaste <strong className="text-purple-400">{seleccionComboIds.length} prendas</strong></span>
+                  <span className="text-sm font-bold">
+                    Seleccionaste <strong className="text-purple-400">{seleccionComboIds.length} prendas</strong>
+                  </span>
                   <button
                     onClick={() => {
-                      productos.filter((p) => seleccionComboIds.includes(p.id)).forEach((p) => agregarAlCarrito(p));
+                      productos
+                        .filter((p) => seleccionComboIds.includes(p.id))
+                        .forEach((p) => agregarAlCarrito(p, tallasSeleccionadas[p.id], 1));
                       setSeleccionComboIds([]);
                       mostrarAviso("🔥 ¡Combo añadido a tu bolsa!");
                     }}
-                    className="bg-purple-600 hover:bg-purple-500 text-xs font-extrabold uppercase px-6 py-3 rounded-lg"
+                    className="w-full sm:w-auto bg-purple-600 hover:bg-purple-500 text-xs font-extrabold uppercase px-6 py-3 rounded-lg"
                   >
                     🟣 Agregar Combo a la Bolsa
                   </button>
@@ -1071,8 +1432,12 @@ export default function UrbanStreetPlatform() {
               ) : (
                 carrito.map((item, idx) => (
                   <div key={idx} className="flex justify-between border-b border-zinc-800 pb-2">
-                    <span>{item.producto.nombre} (Talla {item.talla}) x{item.cantidad}</span>
-                    <span className="font-bold text-purple-400">${(item.precioUnitario * item.cantidad).toLocaleString("es-CO")} COP</span>
+                    <span>
+                      {item.producto.nombre} (Talla {item.talla}) x{item.cantidad}
+                    </span>
+                    <span className="font-bold text-purple-400">
+                      ${(item.precioUnitario * item.cantidad).toLocaleString("es-CO")} COP
+                    </span>
                   </div>
                 ))
               )}
@@ -1081,68 +1446,140 @@ export default function UrbanStreetPlatform() {
         </div>
       </section>
 
-      {/* TABLA TALLAS USA */}
+      {/* TABLA TALLAS DUAL (CAMISAS/HOODIES + JEANS HOMBRE/MUJER) */}
       {tablaTallasAbierta && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-3xl w-full p-6 sm:p-8 space-y-5 max-h-[90vh] overflow-y-auto text-xs">
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-3xl w-full p-5 sm:p-8 space-y-6 max-h-[90vh] overflow-y-auto text-xs">
             <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
-              <h3 className="text-lg font-black uppercase text-purple-400">📏 Tabla de Conversión de Tallas (USA / Colombia)</h3>
-              <button onClick={() => setTablaTallasAbierta(false)} className="text-zinc-400 hover:text-white text-base">✕</button>
+              <h3 className="text-base sm:text-lg font-black uppercase text-purple-400">
+                📏 Guía Oficial de Tallas (USA / Colombia)
+              </h3>
+              <button onClick={() => setTablaTallasAbierta(false)} className="text-zinc-400 hover:text-white text-base">
+                ✕
+              </button>
             </div>
-            <table className="w-full text-left border-collapse border border-zinc-800">
-              <thead className="bg-zinc-900 text-purple-300">
-                <tr>
-                  <th className="p-2 border border-zinc-800">Talla COL</th>
-                  <th className="p-2 border border-zinc-800">Equivalente USA</th>
-                  <th className="p-2 border border-zinc-800">Pecho (cm)</th>
-                  <th className="p-2 border border-zinc-800">Largo (cm)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {[
-                  ["XS", "USA 34 / XS", "96 - 100 cm", "66 cm"],
-                  ["S", "USA 36 / S", "102 - 106 cm", "69 cm"],
-                  ["M", "USA 38-40 / M", "108 - 112 cm", "72 cm"],
-                  ["L", "USA 42 / L", "114 - 118 cm", "74 cm"],
-                  ["XL", "USA 44 / XL", "120 - 124 cm", "76 cm"],
-                  ["XXL", "USA 46 / 2XL", "126 - 130 cm", "78 cm"],
-                ].map((row) => (
-                  <tr key={row[0]}>
-                    <td className="p-2 font-bold border border-zinc-800">{row[0]}</td>
-                    <td className="p-2 text-purple-300 border border-zinc-800">{row[1]}</td>
-                    <td className="p-2 border border-zinc-800">{row[2]}</td>
-                    <td className="p-2 border border-zinc-800">{row[3]}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+
+            <div className="space-y-2">
+              <h4 className="font-black uppercase text-purple-300">👕 Camisas, Camisetas y Hoodies (Hombre / Mujer / Unisex)</h4>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse border border-zinc-800">
+                  <thead className="bg-zinc-900 text-purple-300">
+                    <tr>
+                      <th className="p-2 border border-zinc-800">Talla COL</th>
+                      <th className="p-2 border border-zinc-800">Equivalente USA</th>
+                      <th className="p-2 border border-zinc-800">Pecho (cm)</th>
+                      <th className="p-2 border border-zinc-800">Largo (cm)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[
+                      ["XS", "USA 34 / XS", "96 - 100 cm", "66 cm"],
+                      ["S", "USA 36 / S", "102 - 106 cm", "69 cm"],
+                      ["M", "USA 38-40 / M", "108 - 112 cm", "72 cm"],
+                      ["L", "USA 42 / L", "114 - 118 cm", "74 cm"],
+                      ["XL", "USA 44 / XL", "120 - 124 cm", "76 cm"],
+                      ["XXL", "USA 46 / 2XL", "126 - 130 cm", "78 cm"],
+                    ].map((row) => (
+                      <tr key={row[0]}>
+                        <td className="p-2 font-bold border border-zinc-800">{row[0]}</td>
+                        <td className="p-2 text-purple-300 border border-zinc-800">{row[1]}</td>
+                        <td className="p-2 border border-zinc-800">{row[2]}</td>
+                        <td className="p-2 border border-zinc-800">{row[3]}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h4 className="font-black uppercase text-emerald-400">👖 Jeans, Cargos y Pantalones (Hombre / Mujer / Unisex)</h4>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse border border-zinc-800">
+                  <thead className="bg-zinc-900 text-emerald-300">
+                    <tr>
+                      <th className="p-2 border border-zinc-800">Talla Jean</th>
+                      <th className="p-2 border border-zinc-800">Equiv. Dama COL</th>
+                      <th className="p-2 border border-zinc-800">Cintura (cm)</th>
+                      <th className="p-2 border border-zinc-800">Cadera (cm)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[
+                      ["28", "Talla 6 - 8", "72 - 76 cm", "92 - 96 cm"],
+                      ["30", "Talla 10", "77 - 81 cm", "97 - 101 cm"],
+                      ["32", "Talla 12", "82 - 86 cm", "102 - 106 cm"],
+                      ["34", "Talla 14", "87 - 91 cm", "107 - 111 cm"],
+                      ["36", "Talla 16", "92 - 96 cm", "112 - 116 cm"],
+                    ].map((row) => (
+                      <tr key={row[0]}>
+                        <td className="p-2 font-bold border border-zinc-800">{row[0]}</td>
+                        <td className="p-2 text-emerald-300 border border-zinc-800">{row[1]}</td>
+                        <td className="p-2 border border-zinc-800">{row[2]}</td>
+                        <td className="p-2 border border-zinc-800">{row[3]}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </div>
       )}
 
-      {/* CARRITO */}
+      {/* CARRITO LATERAL CON CONTROL DE CANTIDADES Y ENVÍO A WHATSAPP */}
       {carritoAbierto && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex justify-end">
-          <div className="bg-[#121216] border-l border-zinc-800 w-full max-w-md h-full flex flex-col justify-between p-6">
+          <div className="bg-[#121216] border-l border-zinc-800 w-full max-w-md h-full flex flex-col justify-between p-4 sm:p-6">
             <div>
               <div className="flex justify-between items-center border-b border-zinc-800 pb-4">
-                <h3 className="font-black uppercase text-lg">Tu Bolsa Urban Street</h3>
-                <button onClick={() => setCarritoAbierto(false)}>✕</button>
+                <h3 className="font-black uppercase text-base sm:text-lg">Tu Bolsa Urban Street</h3>
+                <button onClick={() => setCarritoAbierto(false)} className="text-lg">✕</button>
               </div>
               {carrito.length === 0 ? (
                 <p className="text-center text-zinc-500 text-sm py-20">Tu bolsa está vacía, parce.</p>
               ) : (
-                <div className="mt-4 space-y-3 max-h-[46vh] overflow-y-auto">
+                <div className="mt-4 space-y-3 max-h-[44vh] overflow-y-auto pr-1">
                   {carrito.map((item, idx) => (
-                    <div key={idx} className="bg-zinc-900 border border-zinc-800 p-3.5 rounded-xl flex justify-between items-center">
-                      <div>
-                        <p className="font-bold text-sm">{item.producto.nombre}</p>
-                        <p className="text-xs text-zinc-400">Talla {item.talla} • Cant: {item.cantidad}</p>
-                        <p className="text-sm font-black text-purple-400 mt-1">${(item.precioUnitario * item.cantidad).toLocaleString("es-CO")} COP</p>
+                    <div
+                      key={idx}
+                      className="bg-zinc-900 border border-zinc-800 p-3 rounded-xl flex justify-between items-center gap-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm truncate">{item.producto.nombre}</p>
+                        <p className="text-xs text-zinc-400">
+                          Talla {item.talla} • ${item.precioUnitario.toLocaleString("es-CO")} c/u
+                        </p>
+                        <p className="text-sm font-black text-purple-400 mt-1">
+                          ${(item.precioUnitario * item.cantidad).toLocaleString("es-CO")} COP
+                        </p>
                       </div>
-                      <button onClick={() => setCarrito((prev) => prev.filter((_, i) => i !== idx))} className="text-xs text-rose-400 font-bold">
-                        Quitar
-                      </button>
+
+                      <div className="flex flex-col items-end gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1.5 bg-zinc-950 border border-zinc-700 rounded-lg px-1.5 py-1">
+                          <button
+                            type="button"
+                            onClick={() => actualizarCantidadCarrito(idx, -1)}
+                            className="w-6 h-6 rounded bg-zinc-800 text-xs font-black"
+                          >
+                            −
+                          </button>
+                          <span className="w-5 text-center text-xs font-black">{item.cantidad}</span>
+                          <button
+                            type="button"
+                            onClick={() => actualizarCantidadCarrito(idx, 1)}
+                            className="w-6 h-6 rounded bg-zinc-800 text-xs font-black"
+                          >
+                            +
+                          </button>
+                        </div>
+                        <button
+                          onClick={() => setCarrito((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-[11px] text-rose-400 font-bold"
+                        >
+                          Quitar
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1158,7 +1595,7 @@ export default function UrbanStreetPlatform() {
                   className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-xs uppercase"
                 />
                 <div className="flex justify-between text-zinc-400">
-                  <span>Subtotal prendas:</span>
+                  <span>Subtotal prendas ({totalPrendasCarrito}):</span>
                   <span>${subtotalCarrito.toLocaleString("es-CO")} COP</span>
                 </div>
                 {descuentoCarrito > 0 && (
@@ -1169,11 +1606,36 @@ export default function UrbanStreetPlatform() {
                 )}
                 <div className="flex justify-between items-center text-base font-black pt-1">
                   <span>Total Prendas:</span>
-                  <span className="text-purple-400">${(subtotalCarrito - descuentoCarrito).toLocaleString("es-CO")} COP</span>
+                  <span className="text-purple-400">
+                    ${(subtotalCarrito - descuentoCarrito).toLocaleString("es-CO")} COP
+                  </span>
                 </div>
-                <button onClick={() => setCheckoutAbierto(true)} className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-4 rounded-xl transition mt-2">
+
+                <button
+                  onClick={() => setCheckoutAbierto(true)}
+                  className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3.5 rounded-xl transition mt-1"
+                >
                   Continuar a Envío y Pago →
                 </button>
+                <a
+                  href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
+                    `¡Hola Urban Street! 👑 Quiero confirmar este pedido de mi bolsa:\n\n${carrito
+                      .map(
+                        (i) =>
+                          `• ${i.producto.nombre} (Talla ${i.talla}) x${i.cantidad} = $${(
+                            i.precioUnitario * i.cantidad
+                          ).toLocaleString("es-CO")} COP`
+                      )
+                      .join("\n")}\n\n💰 *Total:* $${(subtotalCarrito - descuentoCarrito).toLocaleString(
+                      "es-CO"
+                    )} COP`
+                  )}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block w-full bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold uppercase py-3 rounded-xl text-center transition"
+                >
+                  💬 Finalizar Pedido por WhatsApp
+                </a>
               </div>
             )}
           </div>
@@ -1182,21 +1644,34 @@ export default function UrbanStreetPlatform() {
 
       {/* CHECKOUT CON WOMPI */}
       {checkoutAbierto && (
-        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
-          <form onSubmit={procesarCheckout} className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-xl w-full p-6 sm:p-8 space-y-4 max-h-[92vh] overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <form
+            onSubmit={procesarCheckout}
+            className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-xl w-full p-5 sm:p-8 space-y-4 max-h-[92vh] overflow-y-auto"
+          >
             <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
               <div>
-                <h3 className="font-black uppercase text-lg">Despacho y Pago Seguro</h3>
+                <h3 className="font-black uppercase text-base sm:text-lg">Despacho y Pago Seguro</h3>
                 <p className="text-[11px] text-purple-400 font-bold">📍 Despacho directo desde Bogotá D.C.</p>
               </div>
               <button type="button" onClick={() => setCheckoutAbierto(false)}>✕</button>
             </div>
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <input required placeholder="Tu nombre completo" value={clienteNombre} onChange={(e) => setClienteNombre(e.target.value)} className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm" />
-              <input required placeholder="WhatsApp (Ej: 3001234567)" value={clienteWhatsapp} onChange={(e) => setClienteWhatsapp(e.target.value)} className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm" />
+              <input
+                required
+                placeholder="Tu nombre completo"
+                value={clienteNombre}
+                onChange={(e) => setClienteNombre(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm"
+              />
+              <input
+                required
+                placeholder="WhatsApp (Ej: 3113489347)"
+                value={clienteWhatsapp}
+                onChange={(e) => setClienteWhatsapp(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm"
+              />
             </div>
-
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <select
                 value={pais}
@@ -1226,32 +1701,52 @@ export default function UrbanStreetPlatform() {
                   <option key={d} value={d}>{d}</option>
                 ))}
               </select>
-              <select value={ciudad} onChange={(e) => setCiudad(e.target.value)} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs">
+              <select
+                value={ciudad}
+                onChange={(e) => setCiudad(e.target.value)}
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs"
+              >
                 {(GEOGRAFIA[pais]?.[departamento] || []).map((c) => (
                   <option key={c} value={c}>{c}</option>
                 ))}
               </select>
             </div>
-
-            <input required placeholder="Dirección exacta (Calle/Carrera, Barrio, Apto)" value={direccion} onChange={(e) => setDireccion(e.target.value)} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm" />
-
+            <input
+              required
+              placeholder="Dirección exacta (Calle/Carrera, Barrio, Apto)"
+              value={direccion}
+              onChange={(e) => setDireccion(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm"
+            />
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <select value={tipoEntrega} onChange={(e) => setTipoEntrega(e.target.value)} className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs">
+              <select
+                value={tipoEntrega}
+                onChange={(e) => setTipoEntrega(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
+              >
                 <option value="Estándar Programado">🚚 Estándar (Desde Bogotá)</option>
-                {cotizacionEnvio.express_habilitado && <option value="Express Hoy Mismo">⚡ Express Hoy Mismo (Bogotá/Soacha)</option>}
+                {cotizacionEnvio.express_habilitado && (
+                  <option value="Express Hoy Mismo">⚡ Express Hoy Mismo (Bogotá/Soacha)</option>
+                )}
               </select>
-              <select value={fechaEntrega} onChange={(e) => setFechaEntrega(e.target.value)} className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs">
+              <select
+                value={fechaEntrega}
+                onChange={(e) => setFechaEntrega(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
+              >
                 <option value="Hoy | Franja Tarde">Hoy | Franja Tarde</option>
                 <option value="Mañana | 9:00 AM - 1:00 PM">Mañana | 9:00 AM - 1:00 PM</option>
                 <option value="Mañana | 2:00 PM - 6:00 PM">Mañana | 2:00 PM - 6:00 PM</option>
               </select>
             </div>
-
-            <select value={metodoPago} onChange={(e) => setMetodoPago(e.target.value)} className="w-full bg-zinc-900 border border-purple-500/60 rounded-lg px-3 py-2.5 text-xs font-bold">
+            <select
+              value={metodoPago}
+              onChange={(e) => setMetodoPago(e.target.value)}
+              className="w-full bg-zinc-900 border border-purple-500/60 rounded-lg px-3 py-2.5 text-xs font-bold"
+            >
               <option value="WOMPI">💳 Pasarela Segura Wompi (PSE, Nequi, Tarjetas Débito/Crédito)</option>
               <option value="CONTRAENTREGA">💵 Pago Contraentrega al recibir</option>
             </select>
-
             <div className="bg-zinc-900/90 border border-zinc-800 rounded-xl p-4 space-y-1.5 text-xs">
               <div className="flex justify-between">
                 <span>Subtotal prendas:</span>
@@ -1274,15 +1769,17 @@ export default function UrbanStreetPlatform() {
                 <span>${totalConEnvio.toLocaleString("es-CO")} COP</span>
               </div>
             </div>
-
-            <button type="submit" className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-4 rounded-xl text-xs">
+            <button
+              type="submit"
+              className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-4 rounded-xl text-xs"
+            >
               {metodoPago === "CONTRAENTREGA" ? "Confirmar Pedido Contraentrega →" : "Ir a Pagar con Wompi →"}
             </button>
           </form>
         </div>
       )}
 
-      {/* SIMULADOR LOCAL DE PASARELA (MIENTRAS SE AGREGAN LLAVES DE WOMPI) */}
+      {/* SIMULADOR LOCAL DE PASARELA */}
       {pasarelaPendiente && (
         <div className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4">
           <div className="bg-[#141418] border-2 border-purple-500 rounded-2xl max-w-md w-full p-7 space-y-5 text-center">
@@ -1290,15 +1787,25 @@ export default function UrbanStreetPlatform() {
             <h3 className="text-xl font-black uppercase">Pasarela de Pago Wompi</h3>
             <p className="text-xs text-zinc-400">
               Orden <strong className="text-white">{pasarelaPendiente.numero_factura}</strong> por{" "}
-              <strong className="text-purple-400">${pasarelaPendiente.total_pagado_cop.toLocaleString("es-CO")} COP</strong>.
+              <strong className="text-purple-400">
+                ${pasarelaPendiente.total_pagado_cop.toLocaleString("es-CO")} COP
+              </strong>.
               <br />
-              <span className="text-[11px] text-amber-400">(Modo prueba activo mientras conectas tus llaves reales de Wompi)</span>
+              <span className="text-[11px] text-amber-400">
+                (Modo prueba activo mientras conectas tus llaves reales de Wompi)
+              </span>
             </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-              <button onClick={() => responderPasarelaLocal("APPROVED")} className="bg-emerald-600 hover:bg-emerald-500 text-xs font-extrabold uppercase py-3.5 rounded-xl">
+              <button
+                onClick={() => responderPasarelaLocal("APPROVED")}
+                className="bg-emerald-600 hover:bg-emerald-500 text-xs font-extrabold uppercase py-3.5 rounded-xl"
+              >
                 ✅ Simular Pago Aprobado
               </button>
-              <button onClick={() => responderPasarelaLocal("DECLINED")} className="bg-rose-600 hover:bg-rose-500 text-xs font-extrabold uppercase py-3.5 rounded-xl">
+              <button
+                onClick={() => responderPasarelaLocal("DECLINED")}
+                className="bg-rose-600 hover:bg-rose-500 text-xs font-extrabold uppercase py-3.5 rounded-xl"
+              >
                 ❌ Simular Rechazo
               </button>
             </div>
@@ -1316,17 +1823,17 @@ export default function UrbanStreetPlatform() {
                 <p className="text-[11px] font-bold text-zinc-600">Comprobante Digital • Bogotá D.C.</p>
               </div>
               <div className="text-right">
-                <span className="bg-purple-600 text-white text-xs font-black px-3 py-1 rounded">{facturaFinal.numero_factura}</span>
+                <span className="bg-purple-600 text-white text-xs font-black px-3 py-1 rounded">
+                  {facturaFinal.numero_factura}
+                </span>
                 <p className="text-[10px] text-zinc-500 mt-1">{facturaFinal.fecha_emision}</p>
               </div>
             </div>
-
             <div className="text-xs space-y-1 bg-zinc-100 p-3 rounded-xl">
               <p><strong>Cliente:</strong> {facturaFinal.cliente_nombre} ({facturaFinal.cliente_whatsapp})</p>
               <p><strong>Destino:</strong> {facturaFinal.direccion_envio} — {facturaFinal.ciudad}</p>
               <p><strong>Estado de Pago:</strong> {facturaFinal.estado_pago}</p>
             </div>
-
             <div className="space-y-1 text-xs">
               {facturaFinal.items.map((it, idx) => (
                 <div key={idx} className="flex justify-between border-b border-zinc-200 py-1.5">
@@ -1335,17 +1842,27 @@ export default function UrbanStreetPlatform() {
                 </div>
               ))}
             </div>
-
             <div className="text-xs space-y-1 border-t border-zinc-300 pt-2">
-              <div className="flex justify-between"><span>Subtotal:</span><span>${facturaFinal.subtotal_prendas_cop.toLocaleString("es-CO")} COP</span></div>
+              <div className="flex justify-between">
+                <span>Subtotal:</span>
+                <span>${facturaFinal.subtotal_prendas_cop.toLocaleString("es-CO")} COP</span>
+              </div>
               {facturaFinal.descuento_aplicado_cop > 0 && (
-                <div className="flex justify-between text-emerald-700 font-bold"><span>Descuento:</span><span>-${facturaFinal.descuento_aplicado_cop.toLocaleString("es-CO")} COP</span></div>
+                <div className="flex justify-between text-emerald-700 font-bold">
+                  <span>Descuento:</span>
+                  <span>-${facturaFinal.descuento_aplicado_cop.toLocaleString("es-CO")} COP</span>
+                </div>
               )}
-              <div className="flex justify-between"><span>Domicilio:</span><span>${facturaFinal.valor_domicilio_cop.toLocaleString("es-CO")} COP</span></div>
-              <div className="flex justify-between text-base font-black pt-1"><span>TOTAL:</span><span>${facturaFinal.total_pagado_cop.toLocaleString("es-CO")} COP</span></div>
+              <div className="flex justify-between">
+                <span>Domicilio:</span>
+                <span>${facturaFinal.valor_domicilio_cop.toLocaleString("es-CO")} COP</span>
+              </div>
+              <div className="flex justify-between text-base font-black pt-1">
+                <span>TOTAL:</span>
+                <span>${facturaFinal.total_pagado_cop.toLocaleString("es-CO")} COP</span>
+              </div>
             </div>
-
-            <div className="grid grid-cols-2 gap-2 pt-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
               <a
                 href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
                   `¡Hola Urban Street! Adjunto mi comprobante *${facturaFinal.numero_factura}* (${facturaFinal.estado_pago}) por $${facturaFinal.total_pagado_cop.toLocaleString("es-CO")} COP.`
@@ -1356,7 +1873,10 @@ export default function UrbanStreetPlatform() {
               >
                 📲 Enviar por WhatsApp
               </a>
-              <button onClick={() => setFacturaFinal(null)} className="bg-zinc-900 text-white text-xs font-extrabold uppercase py-3 rounded-xl">
+              <button
+                onClick={() => setFacturaFinal(null)}
+                className="bg-zinc-900 text-white text-xs font-extrabold uppercase py-3 rounded-xl"
+              >
                 Cerrar
               </button>
             </div>
@@ -1367,19 +1887,52 @@ export default function UrbanStreetPlatform() {
       {/* MODAL TRABAJA CON NOSOTROS */}
       {trabajaAbierto && (
         <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
-          <form onSubmit={enviarPostulacionCV} className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-md w-full p-6 space-y-4">
+          <form
+            onSubmit={enviarPostulacionCV}
+            className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-md w-full p-6 space-y-4"
+          >
             <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
               <h3 className="font-black uppercase text-base text-purple-400">💼 Trabaja en Urban Street</h3>
               <button type="button" onClick={() => setTrabajaAbierto(false)}>✕</button>
             </div>
-            <input required placeholder="Nombre completo" value={cvNombre} onChange={(e) => setCvNombre(e.target.value)} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm" />
-            <input required placeholder="Ciudad de residencia" value={cvCiudad} onChange={(e) => setCvCiudad(e.target.value)} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm" />
-            <input required placeholder="WhatsApp de contacto" value={cvWhatsapp} onChange={(e) => setCvWhatsapp(e.target.value)} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm" />
+            <input
+              required
+              placeholder="Nombre completo"
+              value={cvNombre}
+              onChange={(e) => setCvNombre(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
+            <input
+              required
+              placeholder="Ciudad de residencia"
+              value={cvCiudad}
+              onChange={(e) => setCvCiudad(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
+            <input
+              required
+              placeholder="WhatsApp de contacto"
+              value={cvWhatsapp}
+              onChange={(e) => setCvWhatsapp(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
             <div>
-              <label className="text-[11px] font-bold text-zinc-400 block mb-1">Adjunta tu Hoja de Vida (PDF o Word):</label>
-              <input required type="file" accept=".pdf,.doc,.docx" onChange={(e) => setCvArchivo(e.target.files?.[0] || null)} className="w-full text-xs text-zinc-300" />
+              <label className="text-[11px] font-bold text-zinc-400 block mb-1">
+                Adjunta tu Hoja de Vida (PDF o Word):
+              </label>
+              <input
+                required
+                type="file"
+                accept=".pdf,.doc,.docx"
+                onChange={(e) => setCvArchivo(e.target.files?.[0] || null)}
+                className="w-full text-xs text-zinc-300"
+              />
             </div>
-            <button disabled={enviandoCv} type="submit" className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-3 rounded-xl text-xs">
+            <button
+              disabled={enviandoCv}
+              type="submit"
+              className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-3 rounded-xl text-xs"
+            >
               {enviandoCv ? "Subiendo Hoja de Vida..." : "Enviar Postulación →"}
             </button>
           </form>
@@ -1391,7 +1944,9 @@ export default function UrbanStreetPlatform() {
         <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
           <div className="bg-[#141418] border border-zinc-700 rounded-2xl max-w-xl w-full p-6 space-y-4 text-xs text-zinc-300 leading-relaxed">
             <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
-              <h3 className="font-black uppercase text-sm text-purple-400">🔒 Política de Privacidad y Tratamiento de Datos (Ley 1581 de 2012)</h3>
+              <h3 className="font-black uppercase text-sm text-purple-400">
+                🔒 Política de Privacidad y Tratamiento de Datos (Ley 1581 de 2012)
+              </h3>
               <button onClick={() => setPrivacidadAbierta(false)}>✕</button>
             </div>
             <p>
@@ -1400,7 +1955,10 @@ export default function UrbanStreetPlatform() {
             <p>
               Los datos suministrados (nombre, teléfono WhatsApp, dirección de entrega y correo) se utilizan exclusivamente para procesar pedidos, emitir facturación digital, gestionar despachos y brindar atención al cliente.
             </p>
-            <button onClick={() => setPrivacidadAbierta(false)} className="w-full bg-purple-600 text-white font-bold uppercase py-2.5 rounded-lg">
+            <button
+              onClick={() => setPrivacidadAbierta(false)}
+              className="w-full bg-purple-600 text-white font-bold uppercase py-2.5 rounded-lg"
+            >
               Entendido
             </button>
           </div>
@@ -1412,61 +1970,266 @@ export default function UrbanStreetPlatform() {
         <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
           <div className="bg-[#141418] border border-zinc-700 rounded-2xl max-w-xl w-full p-6 space-y-4 text-xs text-zinc-300 leading-relaxed">
             <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
-              <h3 className="font-black uppercase text-sm text-purple-400">🔄 Cambios, Garantías y Derecho de Retracto (Ley 1480)</h3>
+              <h3 className="font-black uppercase text-sm text-purple-400">
+                🔄 Cambios, Garantías y Derecho de Retracto (Ley 1480)
+              </h3>
               <button onClick={() => setGarantiasAbierta(false)}>✕</button>
             </div>
             <p>
-              <strong>1. Cambios de Talla:</strong> Puedes solicitar cambio de talla dentro de los <strong>15 días calendario</strong> siguientes a la entrega, siempre que la prenda conserve sus etiquetas originales, sin uso y en perfecto estado.
+              <strong>1. Cambios de Talla:</strong> Puedes solicitar cambio de talla dentro de los{" "}
+              <strong>15 días calendario</strong> siguientes a la entrega, siempre que la prenda conserve sus etiquetas originales, sin uso y en perfecto estado.
             </p>
             <p>
-              <strong>2. Garantía de Calidad:</strong> Todas nuestras prendas cuentan con <strong>30 días de garantía</strong> por defectos de confección, costuras o estampado.
+              <strong>2. Garantía de Calidad:</strong> Todas nuestras prendas cuentan con{" "}
+              <strong>30 días de garantía</strong> por defectos de confección, costuras o estampado.
             </p>
             <p>
-              <strong>3. Derecho de Retracto (Estatuto del Consumidor):</strong> En compras realizadas por canales no presenciales, dispones de <strong>5 días hábiles</strong> contados a partir de la entrega del producto para ejercer el derecho de retracto y solicitar la devolución del dinero.
+              <strong>3. Derecho de Retracto (Estatuto del Consumidor):</strong> En compras realizadas por canales no presenciales, dispones de{" "}
+              <strong>5 días hábiles</strong> contados a partir de la entrega del producto para ejercer el derecho de retracto y solicitar la devolución del dinero.
             </p>
-            <button onClick={() => setGarantiasAbierta(false)} className="w-full bg-purple-600 text-white font-bold uppercase py-2.5 rounded-lg">
+            <button
+              onClick={() => setGarantiasAbierta(false)}
+              className="w-full bg-purple-600 text-white font-bold uppercase py-2.5 rounded-lg"
+            >
               Cerrar
             </button>
           </div>
         </div>
       )}
 
-      {/* ASISTENTE IA FLOTANTE "GILDER" */}
-      <div className="fixed bottom-5 right-5 z-40">
+      {/* BOTÓN WHATSAPP FLOTANTE + ASISTENTE IA INTERACTIVO "GILDER" */}
+      <div className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 z-40 flex flex-col items-end gap-2.5">
+        {/* Botón WhatsApp Oficial SIEMPRE arriba de Gilder */}
+        <a
+          href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
+            "¡Hola Urban Street! 👑 Quisiera recibir asesoría personalizada sobre sus prendas."
+          )}`}
+          target="_blank"
+          rel="noreferrer"
+          aria-label="Contactar por WhatsApp"
+          className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs uppercase px-4 py-3 rounded-full shadow-2xl shadow-emerald-900/50 flex items-center gap-2 transition hover:scale-105"
+        >
+          <svg className="w-4 h-4 fill-current shrink-0" viewBox="0 0 24 24">
+            <path d="M20.52 3.48A11.86 11.86 0 0 0 12.07 0C5.5 0 .16 5.34.16 11.91c0 2.1.55 4.15 1.59 5.95L0 24l6.32-1.66a11.87 11.87 0 0 0 5.75 1.47h.01c6.57 0 11.91-5.34 11.91-11.91 0-3.18-1.24-6.17-3.47-8.42zM12.08 21.8h-.01a9.87 9.87 0 0 1-5.03-1.38l-.36-.21-3.75.98 1-3.66-.24-.37a9.85 9.85 0 0 1-1.51-5.25c0-5.45 4.44-9.89 9.9-9.89 2.64 0 5.13 1.03 7 2.9a9.82 9.82 0 0 1 2.89 7c0 5.45-4.44 9.88-9.89 9.88zm5.43-7.41c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.97-.94 1.16-.17.2-.35.22-.64.07-.3-.15-1.26-.46-2.39-1.47-.88-.79-1.48-1.76-1.65-2.06-.17-.3-.02-.46.13-.61.13-.13.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.61-.92-2.21-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48 0 1.46 1.07 2.88 1.21 3.07.15.2 2.1 3.2 5.08 4.49.71.31 1.26.49 1.69.63.71.23 1.36.2 1.87.12.57-.09 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35z" />
+          </svg>
+          <span>WhatsApp</span>
+        </a>
+
+        {/* Chat Interactivo IA Gilder */}
         {chatAbierto ? (
-          <div className="bg-[#141418] border border-purple-500 rounded-2xl w-80 sm:w-96 shadow-2xl overflow-hidden">
-            <div className="bg-purple-600 px-4 py-3 flex justify-between items-center">
-              <span className="font-black text-xs uppercase">👑 Gilder • Asesor IA Urban Street</span>
-              <button onClick={() => setChatAbierto(false)} className="text-xs font-bold">✕</button>
+          <div className="bg-[#141418] border border-purple-500 rounded-2xl w-[calc(100vw-2rem)] sm:w-[410px] shadow-2xl overflow-hidden flex flex-col max-h-[82vh]">
+            <div className="bg-purple-600 px-4 py-3 flex justify-between items-center shrink-0">
+              <div>
+                <span className="font-black text-xs uppercase block">👑 Gilder • Estilista IA Urban Street</span>
+                <span className="text-[10px] text-purple-100">Asesoría de tallas, colores y outfits en vivo</span>
+              </div>
+              <button onClick={() => setChatAbierto(false)} className="text-sm font-bold px-1.5">
+                ✕
+              </button>
             </div>
-            <div className="p-3 h-64 overflow-y-auto space-y-2.5 text-xs">
+
+            {/* Perfil rápido del cliente para precisión de talla y estilo */}
+            <div className="bg-zinc-950 border-b border-zinc-800 p-2.5 space-y-2 text-[11px] shrink-0">
+              <div className="grid grid-cols-3 gap-1.5">
+                <div>
+                  <label className="text-[9px] text-zinc-400 uppercase font-bold block">Estatura (cm)</label>
+                  <input
+                    type="number"
+                    value={estatura}
+                    onChange={(e) => setEstatura(e.target.value)}
+                    className="w-full bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="text-[9px] text-zinc-400 uppercase font-bold block">Contextura</label>
+                  <select
+                    value={contexturaIA}
+                    onChange={(e) => setContexturaIA(e.target.value)}
+                    className="w-full bg-zinc-900 border border-zinc-700 rounded px-1.5 py-1 text-xs"
+                  >
+                    <option value="delgado">Delgado/a</option>
+                    <option value="atletico">Atlético/a</option>
+                    <option value="robusto">Robusto/a</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[9px] text-zinc-400 uppercase font-bold block">Género</label>
+                  <select
+                    value={generoIA}
+                    onChange={(e) => setGeneroIA(e.target.value)}
+                    className="w-full bg-zinc-900 border border-zinc-700 rounded px-1.5 py-1 text-xs"
+                  >
+                    <option value="Todos">Todos</option>
+                    <option value="Hombre">Hombre</option>
+                    <option value="Mujer">Mujer</option>
+                    <option value="Unisex">Unisex</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {[
+                  { label: "🔥 Outfit Completo", prompt: "Ármame un outfit completo con lo mejor del catálogo" },
+                  { label: "🖤 Look Negro", prompt: "Busco combinar prendas en color negro" },
+                  { label: "👖 Jeans / Cargos", prompt: "Muéstrame jeans o cargos en mi talla" },
+                  { label: "🧥 Hoodies / Camisas", prompt: "Quiero ver hoodies o camisas oversize en mi talla" },
+                ].map((chip) => (
+                  <button
+                    key={chip.label}
+                    type="button"
+                    onClick={() => consultarGilderIA(chip.prompt)}
+                    className="bg-zinc-900 hover:bg-purple-600/30 border border-zinc-700 hover:border-purple-500 text-zinc-200 px-2 py-0.5 rounded-full text-[10px] font-bold transition"
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Historial de mensajes + tarjetas visuales de prendas */}
+            <div className="p-3 flex-1 overflow-y-auto space-y-3 text-xs min-h-[210px]">
               {historialChat.map((m, i) => (
-                <div
-                  key={i}
-                  className={`p-2.5 rounded-xl max-w-[85%] ${
-                    m.autor === "ia" ? "bg-zinc-900 text-zinc-200" : "bg-purple-600 text-white ml-auto"
-                  }`}
-                >
-                  {m.texto}
+                <div key={i} className="space-y-2">
+                  <div
+                    className={`p-2.5 rounded-xl max-w-[88%] leading-relaxed ${
+                      m.autor === "ia" ? "bg-zinc-900 text-zinc-200" : "bg-purple-600 text-white ml-auto"
+                    }`}
+                  >
+                    {m.texto}
+                  </div>
+
+                  {/* Tarjetas visuales de productos recomendados dentro del chat */}
+                  {m.autor === "ia" && m.productos && m.productos.length > 0 && (
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      {m.productos.map((prod) => {
+                        const tallaMatch = obtenerTallaIdealProducto(prod, m.tallaCamisa, m.tallaJean);
+                        const seleccionado = outfitChatSeleccionado.some((x) => x.producto.id === prod.id);
+                        const precio = prod.precio_descuento ?? prod.precio;
+                        const esJean = esPrendaJean(prod.categoria, prod.nombre);
+
+                        return (
+                          <div
+                            key={prod.id}
+                            className={`rounded-xl border p-2 flex flex-col justify-between transition ${
+                              seleccionado
+                                ? "bg-purple-950/60 border-purple-400"
+                                : "bg-zinc-950 border-zinc-800"
+                            }`}
+                          >
+                            <div>
+                              <div className="bg-zinc-900 rounded-lg h-24 flex items-center justify-center overflow-hidden mb-1.5">
+                                {prod.imagen_url ? (
+                                  <img
+                                    src={prod.imagen_url}
+                                    alt={prod.nombre}
+                                    className="w-full h-full object-contain"
+                                  />
+                                ) : (
+                                  <span className="text-3xl">{esJean ? "👖" : "🧥"}</span>
+                                )}
+                              </div>
+                              <p className="font-bold text-[11px] leading-tight line-clamp-2">{prod.nombre}</p>
+                              <p className="text-purple-400 font-black text-[11px] mt-0.5">
+                                ${precio.toLocaleString("es-CO")}
+                              </p>
+                              <span className="inline-block mt-1 bg-zinc-900 border border-zinc-700 text-emerald-400 text-[9px] font-extrabold px-1.5 py-0.5 rounded">
+                                {esJean ? `Jean: ${tallaMatch}` : `Talla: ${tallaMatch}`}
+                              </span>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => togglePrendaOutfitChat(prod, tallaMatch)}
+                              className={`mt-2 w-full py-1.5 rounded-lg text-[10px] font-extrabold uppercase transition ${
+                                seleccionado
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-purple-600 hover:bg-purple-500 text-white"
+                              }`}
+                            >
+                              {seleccionado ? "✓ En mi Outfit" : "+ Elegir Prenda"}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               ))}
+              {cargandoIA && (
+                <div className="bg-zinc-900 text-purple-300 p-2.5 rounded-xl w-fit text-[11px] font-bold animate-pulse">
+                  👑 Gilder está armando tu combinación...
+                </div>
+              )}
             </div>
-            <form onSubmit={enviarMensajeIA} className="p-2.5 border-t border-zinc-800 space-y-2">
+
+            {/* Panel de cierre de Outfit seleccionado (Bolsa o WhatsApp con Nombre y Ciudad) */}
+            {outfitChatSeleccionado.length > 0 && (
+              <div className="bg-purple-950/50 border-t border-purple-500/40 p-2.5 space-y-2 text-[11px] shrink-0">
+                <div className="flex justify-between items-center">
+                  <span className="font-black text-purple-300">
+                    🔥 Outfit seleccionado ({outfitChatSeleccionado.length} prenda/s)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setOutfitChatSeleccionado([])}
+                    className="text-[10px] text-zinc-400 underline"
+                  >
+                    Limpiar
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    placeholder="Tu nombre"
+                    value={chatClienteNombre}
+                    onChange={(e) => setChatClienteNombre(e.target.value)}
+                    className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs"
+                  />
+                  <input
+                    placeholder="Tu ciudad"
+                    value={chatClienteCiudad}
+                    onChange={(e) => setChatClienteCiudad(e.target.value)}
+                    className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={pasarOutfitChatABolsa}
+                    className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-2 rounded-lg text-[10px]"
+                  >
+                    🛒 Llevar en Catálogo
+                  </button>
+                  <a
+                    href={generarEnlaceWhatsAppOutfit()}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold uppercase py-2 rounded-lg text-[10px] text-center"
+                  >
+                    📲 Asesor WhatsApp
+                  </a>
+                </div>
+              </div>
+            )}
+
+            <form onSubmit={enviarMensajeIA} className="p-2.5 border-t border-zinc-800 space-y-2 shrink-0 bg-[#141418]">
               <div className="flex gap-1.5">
                 <input
-                  type="number"
-                  value={estatura}
-                  onChange={(e) => setEstatura(e.target.value)}
-                  placeholder="cm"
-                  className="w-16 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs text-center"
+                  value={colorIA}
+                  onChange={(e) => setColorIA(e.target.value)}
+                  placeholder="Color"
+                  className="w-20 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs"
                 />
                 <input
                   value={mensajeIA}
                   onChange={(e) => setMensajeIA(e.target.value)}
-                  placeholder="Pregunta talla o pinta..."
+                  placeholder="Ej: Qué combino con hoodie negro..."
                   className="flex-1 bg-zinc-950 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs"
                 />
-                <button type="submit" className="bg-purple-600 px-3 rounded-lg text-xs font-bold">
+                <button
+                  type="submit"
+                  disabled={cargandoIA}
+                  className="bg-purple-600 hover:bg-purple-500 px-3 rounded-lg text-xs font-bold"
+                >
                   →
                 </button>
               </div>
@@ -1475,7 +2238,7 @@ export default function UrbanStreetPlatform() {
         ) : (
           <button
             onClick={() => setChatAbierto(true)}
-            className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold text-xs uppercase px-4 py-3.5 rounded-full shadow-2xl shadow-purple-700/50 flex items-center gap-2 transition"
+            className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold text-xs uppercase px-4 py-3.5 rounded-full shadow-2xl shadow-purple-700/50 flex items-center gap-2 transition hover:scale-105"
           >
             <span>👑</span>
             <span>Asesor IA Gilder</span>
@@ -1486,34 +2249,30 @@ export default function UrbanStreetPlatform() {
       {/* FOOTER CON MEDIOS DE PAGO Y LOGOS */}
       <footer className="border-t border-zinc-900 bg-[#070709] py-12 px-4 text-xs text-zinc-400">
         <div className="max-w-7xl mx-auto space-y-8">
-          {/* Franja de Medios de Pago Aceptados con Logos */}
           <div className="bg-[#111115] border border-zinc-800/90 rounded-2xl p-5 sm:p-6">
             <p className="text-center text-[11px] font-black uppercase tracking-[0.2em] text-zinc-300 mb-4">
               💳 Medios de Pago Aceptados • Compra 100% Segura
             </p>
-            <div className="flex flex-wrap items-center justify-center gap-3 sm:gap-4">
-              {/* Tarjeta Débito */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-center gap-2.5 sm:gap-4">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-7 h-5" viewBox="0 0 36 24" fill="none">
                   <rect width="36" height="24" rx="4" fill="#1E293B" />
                   <rect y="5" width="36" height="4" fill="#38BDF8" />
                   <rect x="4" y="14" width="10" height="3" rx="1" fill="#94A3B8" />
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">Tarjeta Débito</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">Tarjeta Débito</span>
               </div>
 
-              {/* Tarjeta Crédito (Visa / Mastercard) */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-8 h-5" viewBox="0 0 38 24" fill="none">
                   <rect width="38" height="24" rx="4" fill="#18181B" />
                   <circle cx="15" cy="12" r="6.5" fill="#EB001B" />
                   <circle cx="23" cy="12" r="6.5" fill="#F79E1B" fillOpacity="0.9" />
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">Tarjeta Crédito</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">Tarjeta Crédito</span>
               </div>
 
-              {/* PSE */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-7 h-5" viewBox="0 0 36 24" fill="none">
                   <rect width="36" height="24" rx="4" fill="#0F172A" />
                   <circle cx="18" cy="12" r="8" fill="#1D4ED8" stroke="#FACC15" strokeWidth="1.5" />
@@ -1521,11 +2280,10 @@ export default function UrbanStreetPlatform() {
                     PSE
                   </text>
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">PSE</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">PSE</span>
               </div>
 
-              {/* PayPal */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-7 h-5" viewBox="0 0 36 24" fill="none">
                   <rect width="36" height="24" rx="4" fill="#003087" />
                   <text x="18" y="16" textAnchor="middle" fill="#009CDE" fontSize="13" fontWeight="900" fontStyle="italic" fontFamily="sans-serif">
@@ -1535,22 +2293,20 @@ export default function UrbanStreetPlatform() {
                     P
                   </text>
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">PayPal</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">PayPal</span>
               </div>
 
-              {/* Addi */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-8 h-5" viewBox="0 0 38 24" fill="none">
                   <rect width="38" height="24" rx="4" fill="#0052FF" />
                   <text x="19" y="15.5" textAnchor="middle" fill="#FFFFFF" fontSize="9.5" fontWeight="900" fontFamily="sans-serif">
                     addi
                   </text>
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">Addi</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">Addi</span>
               </div>
 
-              {/* Sistecrédito */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-8 h-5" viewBox="0 0 38 24" fill="none">
                   <rect width="38" height="24" rx="4" fill="#047857" />
                   <circle cx="10" cy="12" r="4" fill="#34D399" />
@@ -1558,28 +2314,29 @@ export default function UrbanStreetPlatform() {
                     SC
                   </text>
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">Sistecrédito</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">Sistecrédito</span>
               </div>
 
-              {/* Codensa */}
-              <div className="bg-zinc-950 border border-zinc-800 px-3.5 py-2 rounded-xl flex items-center gap-2.5 shadow-sm">
+              <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl flex items-center gap-2 shadow-sm">
                 <svg className="w-8 h-5" viewBox="0 0 38 24" fill="none">
                   <rect width="38" height="24" rx="4" fill="#FACC15" />
                   <text x="19" y="15" textAnchor="middle" fill="#18181B" fontSize="7.5" fontWeight="900" fontFamily="sans-serif">
                     COD
                   </text>
                 </svg>
-                <span className="font-extrabold text-[11px] text-zinc-200 uppercase">Codensa</span>
+                <span className="font-extrabold text-[10px] sm:text-[11px] text-zinc-200 uppercase">Codensa</span>
               </div>
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
+          <div className="flex flex-col sm:flex-row justify-between items-center gap-4 text-center sm:text-left">
             <div>
               <p className="font-black text-white uppercase text-sm">👑 URBAN STREET BOGOTÁ D.C.</p>
-              <p className="text-[11px] text-zinc-500 mt-0.5">Streetwear Exclusivo • Despachos Nacionales e Internacionales</p>
+              <p className="text-[11px] text-zinc-500 mt-0.5">
+                Streetwear Exclusivo • Despachos Nacionales e Internacionales
+              </p>
             </div>
-            <div className="flex flex-wrap justify-center gap-5 font-bold">
+            <div className="flex flex-wrap justify-center gap-4 sm:gap-5 font-bold">
               <a href={TIKTOK_URL} target="_blank" rel="noreferrer" className="hover:text-purple-400">
                 🎵 TikTok Oficial
               </a>
