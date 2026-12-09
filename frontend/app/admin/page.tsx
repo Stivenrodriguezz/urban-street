@@ -13,6 +13,8 @@ interface Producto {
   activo: boolean;
   ultimas_unidades: boolean;
   tallas_stock: Record<string, number>;
+  colores?: string[];
+  stock_por_color_talla?: Record<string, Record<string, number>>;
   imagen_url: string;
   imagenes?: string[];
 }
@@ -145,6 +147,22 @@ interface ReporteVendedorPersonal {
   facturas: FacturaAutomatica[];
 }
 
+interface OpcionColor {
+  nombre: string;
+  hex: string;
+}
+
+const CATALOGO_COLORES: OpcionColor[] = [
+  { nombre: "Negro Carbón", hex: "#111115" },
+  { nombre: "Blanco Hueso", hex: "#F4F4F5" },
+  { nombre: "Gris Ceniza", hex: "#71717A" },
+  { nombre: "Morado Urban", hex: "#9333EA" },
+  { nombre: "Azul Índigo", hex: "#2563EB" },
+  { nombre: "Verde Militar", hex: "#3F6212" },
+  { nombre: "Beige Arena", hex: "#D6C7B2" },
+  { nombre: "Rojo Carmesí", hex: "#DC2626" },
+];
+
 const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080")
   .trim()
   .replace(/\/+$/, "");
@@ -181,6 +199,101 @@ function obtenerGaleriaProducto(p: Producto): string[] {
     return [p.imagen_url, ...lista];
   }
   return lista;
+}
+
+function obtenerTallasSugeridas(categoria: string, genero: string): Record<string, number> {
+  const cat = categoria.toLowerCase();
+  const gen = genero.toLowerCase();
+
+  if (cat.includes("jean") || cat.includes("cargo") || cat.includes("pantalon")) {
+    if (gen === "mujer") {
+      return { "6": 4, "8": 6, "10": 6, "12": 4, "14": 2 };
+    }
+    return { "28": 4, "30": 6, "32": 8, "34": 5, "36": 3 };
+  }
+
+  if (cat.includes("calzado") || cat.includes("tenis") || cat.includes("zapato")) {
+    if (gen === "mujer") {
+      return { "35": 2, "36": 4, "37": 5, "38": 4, "39": 2 };
+    }
+    return { "39": 2, "40": 4, "41": 6, "42": 5, "43": 2 };
+  }
+
+  if (cat.includes("accesorio") || cat.includes("gorra") || cat.includes("bolso")) {
+    return { ÚNICA: 10 };
+  }
+
+  if (gen === "mujer") {
+    return { XS: 3, S: 6, M: 8, L: 5, XL: 2 };
+  }
+  return { S: 5, M: 8, L: 8, XL: 4 };
+}
+
+function consolidarTallasDesdeMatriz(
+  matriz: Record<string, Record<string, number>>,
+  tallasBase: string[]
+): Record<string, number> {
+  const totales: Record<string, number> = {};
+  for (const t of tallasBase) {
+    totales[t] = 0;
+  }
+  for (const porTalla of Object.values(matriz)) {
+    for (const [talla, cant] of Object.entries(porTalla || {})) {
+      totales[talla] = (totales[talla] || 0) + Math.max(0, Number(cant) || 0);
+    }
+  }
+  return totales;
+}
+
+function construirMatrizInicial(
+  colores: string[],
+  tallasStock: Record<string, number>,
+  existente?: Record<string, Record<string, number>>
+): Record<string, Record<string, number>> {
+  const tallasKeys = Object.keys(tallasStock);
+  const coloresActivos = colores.length > 0 ? colores : ["Negro Carbón"];
+  const resultado: Record<string, Record<string, number>> = {};
+
+  coloresActivos.forEach((color, idxColor) => {
+    resultado[color] = {};
+    tallasKeys.forEach((talla) => {
+      if (existente?.[color]?.[talla] !== undefined) {
+        resultado[color][talla] = Math.max(0, Number(existente[color][talla]) || 0);
+      } else if (idxColor === 0) {
+        resultado[color][talla] = Math.max(0, Number(tallasStock[talla]) || 0);
+      } else {
+        resultado[color][talla] = 0;
+      }
+    });
+  });
+
+  return resultado;
+}
+
+function calcularStockTotalMatriz(matriz: Record<string, Record<string, number>>): number {
+  let total = 0;
+  for (const porTalla of Object.values(matriz)) {
+    for (const cant of Object.values(porTalla || {})) {
+      total += Math.max(0, Number(cant) || 0);
+    }
+  }
+  return total;
+}
+
+function calcularStockTotalPlano(tallasStock: Record<string, number>): number {
+  return Object.values(tallasStock || {}).reduce(
+    (acc, cant) => acc + Math.max(0, Number(cant) || 0),
+    0
+  );
+}
+
+function buscarHexColor(nombreColor: string): string {
+  const encontrado = CATALOGO_COLORES.find(
+    (c) => c.nombre.toLowerCase() === nombreColor.trim().toLowerCase()
+  );
+  if (encontrado) return encontrado.hex;
+  const matchHex = nombreColor.match(/#[0-9a-fA-F]{6}/);
+  return matchHex ? matchHex[0] : "#9333EA";
 }
 
 async function subirArchivoStorage(
@@ -241,7 +354,9 @@ async function subirArchivoStorage(
 async function sincronizarExtrasProductoSupabase(
   id: string,
   descripcion: string,
-  imagenes: string[]
+  imagenes: string[],
+  colores?: string[],
+  stockPorColorTalla?: Record<string, Record<string, number>>
 ) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !id) return;
   try {
@@ -257,27 +372,17 @@ async function sincronizarExtrasProductoSupabase(
         descripcion,
         imagenes,
         imagen_url: imagenes[0] || "",
+        ...(colores ? { colores } : {}),
+        ...(stockPorColorTalla ? { stock_por_color_talla: stockPorColorTalla } : {}),
       }),
     });
   } catch {
-    // Si la columna aún no existe en Supabase, no bloquea el flujo
+    // Si alguna columna aún no existe en Supabase, no bloquea el flujo
   }
 }
 
-const PRESET_TALLAS_CAMISA: Record<string, number> = {
-  S: 5,
-  M: 8,
-  L: 8,
-  XL: 4,
-};
-
-const PRESET_TALLAS_JEAN: Record<string, number> = {
-  "28": 4,
-  "30": 6,
-  "32": 8,
-  "34": 5,
-  "36": 3,
-};
+const TALLAS_INICIALES = obtenerTallasSugeridas("Hoodies", "Unisex");
+const COLORES_INICIALES = ["Negro Carbón"];
 
 export default function UrbanStreetAdminPanel() {
   const [tokenInput, setTokenInput] = useState("");
@@ -309,7 +414,9 @@ export default function UrbanStreetAdminPanel() {
   const [cliTallaPref, setCliTallaPref] = useState("");
   const [cliNotas, setCliNotas] = useState("");
   const [busquedaCliente, setBusquedaCliente] = useState("");
-  const [filtroNivelCliente, setFiltroNivelCliente] = useState<"TODOS" | "VIP" | "FRECUENTE" | "NUEVO">("TODOS");
+  const [filtroNivelCliente, setFiltroNivelCliente] = useState<
+    "TODOS" | "VIP" | "FRECUENTE" | "NUEVO"
+  >("TODOS");
   const [guardandoCliente, setGuardandoCliente] = useState(false);
 
   const [periodoDash, setPeriodoDash] = useState("todo");
@@ -320,7 +427,7 @@ export default function UrbanStreetAdminPanel() {
   >("TODOS");
   const [busquedaPedido, setBusquedaPedido] = useState("");
 
-  // Formulario Nueva Prenda (con descripción y galería ilimitada)
+  // Formulario Nueva Prenda (con colores, color personalizado, tallas por género/categoría y matriz color x talla)
   const [prodNombre, setProdNombre] = useState("");
   const [prodDescripcion, setProdDescripcion] = useState("");
   const [prodCategoria, setProdCategoria] = useState("Hoodies");
@@ -330,14 +437,27 @@ export default function UrbanStreetAdminPanel() {
   const [prodDrop, setProdDrop] = useState(true);
   const [prodUltimas, setProdUltimas] = useState(false);
   const [prodImagenes, setProdImagenes] = useState<string[]>([]);
-  const [tallasForm, setTallasForm] = useState<Record<string, number>>(PRESET_TALLAS_CAMISA);
+  const [coloresForm, setColoresForm] = useState<string[]>(COLORES_INICIALES);
+  const [colorPersonalizadoNombre, setColorPersonalizadoNombre] = useState("");
+  const [colorPersonalizadoHex, setColorPersonalizadoHex] = useState("#EAB308");
+  const [tallasForm, setTallasForm] = useState<Record<string, number>>(TALLAS_INICIALES);
+  const [matrizStockForm, setMatrizStockForm] = useState<Record<string, Record<string, number>>>(
+    () => construirMatrizInicial(COLORES_INICIALES, TALLAS_INICIALES)
+  );
   const [nuevaTallaKey, setNuevaTallaKey] = useState("");
   const [nuevaTallaCant, setNuevaTallaCant] = useState("5");
   const [subiendoMediaProd, setSubiendoMediaProd] = useState(false);
   const [progresoSubidaProd, setProgresoSubidaProd] = useState("");
 
-  // Edición de catálogo existente
+  // Edición de catálogo existente (incluye color x talla y color personalizado)
   const [stockEditando, setStockEditando] = useState<Record<string, Record<string, number>>>({});
+  const [matrizEditando, setMatrizEditando] = useState<
+    Record<string, Record<string, Record<string, number>>>
+  >({});
+  const [coloresEditando, setColoresEditando] = useState<Record<string, string[]>>({});
+  const [nuevoColorProd, setNuevoColorProd] = useState<
+    Record<string, { nombre: string; hex: string }>
+  >({});
   const [preciosEditando, setPreciosEditando] = useState<
     Record<string, { precio: string; oferta: string; descripcion: string }>
   >({});
@@ -374,10 +494,116 @@ export default function UrbanStreetAdminPanel() {
     setTimeout(() => setAviso(null), 5000);
   };
 
+  // Helpers para sincronizar Colores + Tallas + Stock por Color y Talla en el formulario de creación
+  const aplicarPresetTallasYGenero = (nuevaCat: string, nuevoGen: string) => {
+    const base = obtenerTallasSugeridas(nuevaCat, nuevoGen);
+    setTallasForm(base);
+    setMatrizStockForm((prev) => construirMatrizInicial(coloresForm, base, prev));
+  };
+
+  const toggleColorEnFormulario = (nombreColor: string) => {
+    setColoresForm((prev) => {
+      const existe = prev.includes(nombreColor);
+      let siguiente: string[];
+      if (existe) {
+        if (prev.length === 1) {
+          mostrarAviso("⚠️ Debes mantener al menos un color activo para la prenda.");
+          return prev;
+        }
+        siguiente = prev.filter((c) => c !== nombreColor);
+      } else {
+        siguiente = [...prev, nombreColor];
+      }
+      setMatrizStockForm((prevMatriz) => construirMatrizInicial(siguiente, tallasForm, prevMatriz));
+      return siguiente;
+    });
+  };
+
+  const agregarColorPersonalizadoFormulario = () => {
+    const nombreLimpio = colorPersonalizadoNombre.trim();
+    if (!nombreLimpio) {
+      mostrarAviso("⚠️ Escribe un nombre para tu color personalizado.");
+      return;
+    }
+    const etiqueta = nombreLimpio.includes("#")
+      ? nombreLimpio
+      : `${nombreLimpio} (${colorPersonalizadoHex.toUpperCase()})`;
+
+    if (!coloresForm.includes(etiqueta)) {
+      const siguiente = [...coloresForm, etiqueta];
+      setColoresForm(siguiente);
+      setMatrizStockForm((prevMatriz) => construirMatrizInicial(siguiente, tallasForm, prevMatriz));
+    }
+    setColorPersonalizadoNombre("");
+  };
+
+  const cambiarCeldaMatrizFormulario = (color: string, talla: string, valor: number) => {
+    const cantLimpia = Math.max(0, Number.isNaN(valor) ? 0 : valor);
+    setMatrizStockForm((prev) => {
+      const siguienteMatriz: Record<string, Record<string, number>> = {
+        ...prev,
+        [color]: {
+          ...(prev[color] || {}),
+          [talla]: cantLimpia,
+        },
+      };
+      setTallasForm(consolidarTallasDesdeMatriz(siguienteMatriz, Object.keys(tallasForm)));
+      return siguienteMatriz;
+    });
+  };
+
+  const totalUnidadesNuevaPrenda = calcularStockTotalMatriz(matrizStockForm);
+
+  // Helpers para edición de un producto existente
+  const cambiarCeldaMatrizProducto = (
+    prodId: string,
+    color: string,
+    talla: string,
+    valor: number,
+    tallasBase: string[]
+  ) => {
+    const cantLimpia = Math.max(0, Number.isNaN(valor) ? 0 : valor);
+    setMatrizEditando((prev) => {
+      const matrizActual = prev[prodId] || {};
+      const siguienteMatriz: Record<string, Record<string, number>> = {
+        ...matrizActual,
+        [color]: {
+          ...(matrizActual[color] || {}),
+          [talla]: cantLimpia,
+        },
+      };
+      setStockEditando((prevStock) => ({
+        ...prevStock,
+        [prodId]: consolidarTallasDesdeMatriz(siguienteMatriz, tallasBase),
+      }));
+      return {
+        ...prev,
+        [prodId]: siguienteMatriz,
+      };
+    });
+  };
+
+  const agregarColorPersonalizadoProducto = (prod: Producto) => {
+    const cfg = nuevoColorProd[prod.id] || { nombre: "", hex: "#9333EA" };
+    const limpio = cfg.nombre.trim();
+    if (!limpio) return;
+    const etiqueta = limpio.includes("#") ? limpio : `${limpio} (${cfg.hex.toUpperCase()})`;
+    const coloresActuales = coloresEditando[prod.id] || prod.colores || ["Negro Carbón"];
+    if (!coloresActuales.includes(etiqueta)) {
+      const siguientesColores = [...coloresActuales, etiqueta];
+      const tallasActuales = stockEditando[prod.id] || prod.tallas_stock;
+      setColoresEditando((prev) => ({ ...prev, [prod.id]: siguientesColores }));
+      setMatrizEditando((prev) => ({
+        ...prev,
+        [prod.id]: construirMatrizInicial(siguientesColores, tallasActuales, prev[prod.id]),
+      }));
+    }
+    setNuevoColorProd((prev) => ({ ...prev, [prod.id]: { nombre: "", hex: cfg.hex } }));
+  };
+
   const cargarClientesCRM = async (token: string) => {
     let cargados: ClienteFidelizacion[] = [];
 
-    // 1. Intentar leer desde Supabase REST
     if (SUPABASE_URL && SUPABASE_ANON_KEY) {
       try {
         const resSupa = await fetch(
@@ -398,7 +624,6 @@ export default function UrbanStreetAdminPanel() {
       }
     }
 
-    // 2. Intentar leer desde backend Rust si existe endpoint
     if (cargados.length === 0) {
       try {
         const resRust = await fetch(`${API_URL}/api/staff/clientes`, {
@@ -413,7 +638,6 @@ export default function UrbanStreetAdminPanel() {
       }
     }
 
-    // 3. Respaldo en localStorage
     if (cargados.length === 0) {
       try {
         const local = localStorage.getItem("urban_street_clientes_v1");
@@ -536,16 +760,35 @@ export default function UrbanStreetAdminPanel() {
           inicializarSelectoresVenta(listaP);
           if (!silencioso) {
             const mapaStock: Record<string, Record<string, number>> = {};
-            const mapaPrecios: Record<string, { precio: string; oferta: string; descripcion: string }> = {};
+            const mapaMatriz: Record<string, Record<string, Record<string, number>>> = {};
+            const mapaColores: Record<string, string[]> = {};
+            const mapaPrecios: Record<
+              string,
+              { precio: string; oferta: string; descripcion: string }
+            > = {};
+
             listaP.forEach((p) => {
+              const cols =
+                Array.isArray(p.colores) && p.colores.length > 0
+                  ? p.colores
+                  : ["Negro Carbón"];
               mapaStock[p.id] = { ...p.tallas_stock };
+              mapaColores[p.id] = cols;
+              mapaMatriz[p.id] = construirMatrizInicial(
+                cols,
+                p.tallas_stock,
+                p.stock_por_color_talla
+              );
               mapaPrecios[p.id] = {
                 precio: String(p.precio),
                 oferta: p.precio_descuento ? String(p.precio_descuento) : "",
                 descripcion: p.descripcion || "",
               };
             });
+
             setStockEditando(mapaStock);
+            setMatrizEditando(mapaMatriz);
+            setColoresEditando(mapaColores);
             setPreciosEditando(mapaPrecios);
           }
         }
@@ -588,7 +831,6 @@ export default function UrbanStreetAdminPanel() {
     setTokenInput("");
   };
 
-  // Subida múltiple sin límite de fotos para nueva prenda
   const subirMultiplesImagenesProducto = async (files: FileList) => {
     const listaArchivos = Array.from(files);
     if (listaArchivos.length === 0) return;
@@ -621,7 +863,6 @@ export default function UrbanStreetAdminPanel() {
     }
   };
 
-  // Agregar más fotos ilimitadas a un producto ya publicado en el catálogo
   const agregarFotosAProductoExistente = async (prod: Producto, files: FileList) => {
     const listaArchivos = Array.from(files);
     if (listaArchivos.length === 0) return;
@@ -675,6 +916,7 @@ export default function UrbanStreetAdminPanel() {
     }
     const precioDescNum = prodPrecioDesc.trim() ? parseInt(prodPrecioDesc, 10) : null;
     const fotoPortada = prodImagenes[0] || "";
+    const tallasFinales = consolidarTallasDesdeMatriz(matrizStockForm, Object.keys(tallasForm));
 
     try {
       const res = await fetch(`${API_URL}/api/admin/productos`, {
@@ -692,7 +934,9 @@ export default function UrbanStreetAdminPanel() {
           precio_descuento: precioDescNum,
           es_drop_exclusivo: prodDrop,
           ultimas_unidades: prodUltimas,
-          tallas_stock: tallasForm,
+          tallas_stock: tallasFinales,
+          colores: coloresForm,
+          stock_por_color_talla: matrizStockForm,
           imagen_url: fotoPortada,
           imagenes: prodImagenes,
         }),
@@ -704,18 +948,25 @@ export default function UrbanStreetAdminPanel() {
           await sincronizarExtrasProductoSupabase(
             creado.id,
             prodDescripcion.trim(),
-            prodImagenes
+            prodImagenes,
+            coloresForm,
+            matrizStockForm
           );
         }
         mostrarAviso(
-          `👑 Prenda "${prodNombre}" publicada con ${prodImagenes.length} foto(s) en el catálogo.`
+          `👑 Prenda "${prodNombre}" publicada (${totalUnidadesNuevaPrenda} unid. en ${coloresForm.length} color(es)).`
         );
+        const tallasReset = obtenerTallasSugeridas(prodCategoria, prodGenero);
+        const coloresReset = ["Negro Carbón"];
         setProdNombre("");
         setProdDescripcion("");
         setProdPrecio("");
         setProdPrecioDesc("");
         setProdImagenes([]);
         setProdUltimas(false);
+        setColoresForm(coloresReset);
+        setTallasForm(tallasReset);
+        setMatrizStockForm(construirMatrizInicial(coloresReset, tallasReset));
         await cargarTodo(tokenActivo, usuarioActual?.rol || "ADMIN");
       } else {
         mostrarAviso(`⚠️ ${await res.text()}`);
@@ -740,16 +991,30 @@ export default function UrbanStreetAdminPanel() {
         body: JSON.stringify(payload),
       });
       if (res.ok) {
-        if (Array.isArray(payload.imagenes) || typeof payload.descripcion === "string") {
-          const prodActual = productos.find((x) => x.id === id);
+        const prodActual = productos.find((x) => x.id === id);
+        if (
+          Array.isArray(payload.imagenes) ||
+          typeof payload.descripcion === "string" ||
+          Array.isArray(payload.colores) ||
+          payload.stock_por_color_talla
+        ) {
           const imgs = Array.isArray(payload.imagenes)
             ? (payload.imagenes as string[])
-            : obtenerGaleriaProducto(prodActual!);
+            : prodActual
+            ? obtenerGaleriaProducto(prodActual)
+            : [];
           const desc =
             typeof payload.descripcion === "string"
               ? payload.descripcion
               : prodActual?.descripcion || "";
-          await sincronizarExtrasProductoSupabase(id, desc, imgs);
+          const cols = Array.isArray(payload.colores)
+            ? (payload.colores as string[])
+            : coloresEditando[id] || prodActual?.colores;
+          const matriz =
+            (payload.stock_por_color_talla as Record<string, Record<string, number>> | undefined) ||
+            matrizEditando[id] ||
+            prodActual?.stock_por_color_talla;
+          await sincronizarExtrasProductoSupabase(id, desc, imgs, cols, matriz);
         }
         mostrarAviso(msgOk);
         await cargarTodo(tokenActivo, usuarioActual?.rol || "ADMIN");
@@ -778,7 +1043,6 @@ export default function UrbanStreetAdminPanel() {
     }
   };
 
-  // Guardar nuevo cliente en el CRM de fidelización
   const registrarClienteCRM = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cliNombre.trim() || !cliWhatsapp.trim()) return;
@@ -1201,7 +1465,6 @@ export default function UrbanStreetAdminPanel() {
     return matchEstado && matchTexto;
   });
 
-  // Cálculo automático de compras y nivel de fidelización por cada cliente registrado
   const clientesConMetricas = clientesLista.map((cli) => {
     const telNorm = normalizarTelefono(cli.whatsapp);
     const comprasValidas = pedidos.filter(
@@ -1260,10 +1523,12 @@ export default function UrbanStreetAdminPanel() {
         { id: "mis_ventas", label: "💰 Mis Ventas" },
       ];
 
+  const tallasFormKeys = Object.keys(tallasForm);
+
   return (
     <div className="min-h-screen bg-[#09090B] text-white">
       {aviso && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-[#141418] border border-purple-500 text-purple-200 px-5 py-3 rounded-full shadow-2xl text-xs font-bold flex items-center gap-3">
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-[#141418] border border-purple-500 text-purple-200 px-5 py-3 rounded-full shadow-2xl text-xs font-bold flex items-center gap-3 max-w-[92vw]">
           <span>{aviso}</span>
           <button onClick={() => setAviso(null)}>✕</button>
         </div>
@@ -1374,7 +1639,9 @@ export default function UrbanStreetAdminPanel() {
                   className="bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs"
                 />
                 <button
-                  onClick={() => cargarTodo(tokenActivo, "ADMIN", periodoDash, fechaIniDash, fechaFinDash)}
+                  onClick={() =>
+                    cargarTodo(tokenActivo, "ADMIN", periodoDash, fechaIniDash, fechaFinDash)
+                  }
                   className="bg-purple-600 hover:bg-purple-500 text-xs font-extrabold uppercase px-3 py-1.5 rounded-lg"
                 >
                   Filtrar
@@ -1384,7 +1651,9 @@ export default function UrbanStreetAdminPanel() {
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-5">
-                <span className="text-[11px] font-bold text-zinc-400 uppercase">Ingresos Confirmados</span>
+                <span className="text-[11px] font-bold text-zinc-400 uppercase">
+                  Ingresos Confirmados
+                </span>
                 <p className="text-2xl sm:text-3xl font-black text-purple-400 mt-1">
                   ${dashboard.total_ingresos_cop.toLocaleString("es-CO")}
                 </p>
@@ -1398,7 +1667,9 @@ export default function UrbanStreetAdminPanel() {
                 <p className="text-2xl sm:text-3xl font-black text-white mt-1">
                   ${dashboard.ticket_promedio_cop.toLocaleString("es-CO")}
                 </p>
-                <span className="text-[11px] text-zinc-400">{dashboard.prendas_vendidas} prendas vendidas</span>
+                <span className="text-[11px] text-zinc-400">
+                  {dashboard.prendas_vendidas} prendas vendidas
+                </span>
               </div>
 
               <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
@@ -1426,13 +1697,19 @@ export default function UrbanStreetAdminPanel() {
                 { titulo: "🔥 Prendas Más Vendidas", items: dashboard.prendas_top },
                 { titulo: "📏 Tallas Más Pedidas", items: dashboard.tallas_top },
               ].map((bloque) => (
-                <div key={bloque.titulo} className="bg-[#121216] border border-zinc-800 rounded-2xl p-5 space-y-3">
+                <div
+                  key={bloque.titulo}
+                  className="bg-[#121216] border border-zinc-800 rounded-2xl p-5 space-y-3"
+                >
                   <h3 className="font-black uppercase text-purple-300">{bloque.titulo}</h3>
                   {bloque.items.length === 0 ? (
                     <p className="text-zinc-500">Sin datos en este período.</p>
                   ) : (
                     bloque.items.slice(0, 6).map((it) => (
-                      <div key={it.etiqueta} className="flex justify-between border-b border-zinc-800/80 pb-1.5">
+                      <div
+                        key={it.etiqueta}
+                        className="flex justify-between border-b border-zinc-800/80 pb-1.5"
+                      >
                         <span className="font-bold truncate pr-2">
                           {it.etiqueta} ({it.cantidad})
                         </span>
@@ -1453,19 +1730,21 @@ export default function UrbanStreetAdminPanel() {
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-2">
-                {(["TODOS", "PENDIENTE_DESPACHO", "DESPACHADOS", "ANULADOS"] as const).map((est) => (
-                  <button
-                    key={est}
-                    onClick={() => setFiltroPedidos(est)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-extrabold uppercase ${
-                      filtroPedidos === est
-                        ? "bg-purple-600 text-white"
-                        : "bg-zinc-900 text-zinc-400 border border-zinc-800"
-                    }`}
-                  >
-                    {est.replace("_", " ")}
-                  </button>
-                ))}
+                {(["TODOS", "PENDIENTE_DESPACHO", "DESPACHADOS", "ANULADOS"] as const).map(
+                  (est) => (
+                    <button
+                      key={est}
+                      onClick={() => setFiltroPedidos(est)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold uppercase ${
+                        filtroPedidos === est
+                          ? "bg-purple-600 text-white"
+                          : "bg-zinc-900 text-zinc-400 border border-zinc-800"
+                      }`}
+                    >
+                      {est.replace("_", " ")}
+                    </button>
+                  )
+                )}
               </div>
               <input
                 placeholder="🔍 Buscar factura, cliente, WhatsApp o ciudad..."
@@ -1505,7 +1784,9 @@ export default function UrbanStreetAdminPanel() {
                         </span>
                         <span
                           className={`font-black px-2 py-0.5 rounded ${
-                            f.despachado ? "bg-sky-600/20 text-sky-300" : "bg-zinc-800 text-zinc-300"
+                            f.despachado
+                              ? "bg-sky-600/20 text-sky-300"
+                              : "bg-zinc-800 text-zinc-300"
                           }`}
                         >
                           {f.despachado ? "🚚 DESPACHADO" : "📦 POR DESPACHAR"}
@@ -1528,8 +1809,8 @@ export default function UrbanStreetAdminPanel() {
                       </p>
                       <p className="text-zinc-200 font-semibold">🛍️ {f.detalle_items}</p>
                       <p className="text-zinc-500">
-                        Asesor: <strong className="text-zinc-300">{f.vendedor_nombre}</strong> • Canal:{" "}
-                        {f.canal_venta}
+                        Asesor: <strong className="text-zinc-300">{f.vendedor_nombre}</strong> •
+                        Canal: {f.canal_venta}
                       </p>
                       {f.motivo_anulacion && (
                         <p className="text-rose-400 font-bold">
@@ -1591,10 +1872,11 @@ export default function UrbanStreetAdminPanel() {
               <span className="text-[10px] font-black uppercase tracking-widest text-purple-400">
                 Facturación Directa a nombre de {usuarioActual.nombre}
               </span>
-              <h2 className="text-xl font-black uppercase mt-1">🛍️ Registrar Venta WhatsApp / POS</h2>
+              <h2 className="text-xl font-black uppercase mt-1">
+                🛍️ Registrar Venta WhatsApp / POS
+              </h2>
             </div>
 
-            {/* Selector rápido de cliente ya fidelizado */}
             {clientesLista.length > 0 && (
               <div className="bg-purple-950/30 border border-purple-500/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                 <span className="font-bold text-purple-300">👤 ¿Cliente ya registrado?</span>
@@ -1677,7 +1959,10 @@ export default function UrbanStreetAdminPanel() {
                   {ventaItems.map((it, idx) => {
                     const p = productos.find((x) => x.id === it.producto_id);
                     return (
-                      <div key={idx} className="flex justify-between items-center bg-zinc-900 px-3 py-2 rounded-lg">
+                      <div
+                        key={idx}
+                        className="flex justify-between items-center bg-zinc-900 px-3 py-2 rounded-lg"
+                      >
                         <span>
                           <strong>{p?.nombre}</strong> • Talla {it.talla} x{it.cantidad}
                         </span>
@@ -1768,8 +2053,12 @@ export default function UrbanStreetAdminPanel() {
 
             <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div>
-                <span className="font-bold text-zinc-300 block">Comprobante de transferencia (opcional):</span>
-                {vComprobanteUrl && <span className="text-emerald-400 text-[11px]">✓ Archivo listo</span>}
+                <span className="font-bold text-zinc-300 block">
+                  Comprobante de transferencia (opcional):
+                </span>
+                {vComprobanteUrl && (
+                  <span className="text-emerald-400 text-[11px]">✓ Archivo listo</span>
+                )}
               </div>
               <input
                 type="file"
@@ -1792,10 +2081,9 @@ export default function UrbanStreetAdminPanel() {
           </form>
         )}
 
-        {/* MÓDULO DE CLIENTES Y FIDELIZACIÓN (ADMIN Y VENDEDOR) */}
+        {/* MÓDULO DE CLIENTES Y FIDELIZACIÓN */}
         {tabActiva === "clientes" && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Formulario de Registro de Cliente */}
             <form
               onSubmit={registrarClienteCRM}
               className="lg:col-span-4 bg-[#121216] border border-purple-500/40 rounded-2xl p-5 sm:p-6 space-y-4 text-xs"
@@ -1881,21 +2169,28 @@ export default function UrbanStreetAdminPanel() {
               </button>
             </form>
 
-            {/* Directorio de Clientes y Conteo de Compras */}
             <div className="lg:col-span-8 space-y-4 text-xs">
               <div className="grid grid-cols-3 gap-3">
                 <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-4">
-                  <span className="text-[10px] font-bold uppercase text-zinc-400">Total Clientes</span>
-                  <p className="text-2xl font-black text-white mt-0.5">{clientesConMetricas.length}</p>
+                  <span className="text-[10px] font-bold uppercase text-zinc-400">
+                    Total Clientes
+                  </span>
+                  <p className="text-2xl font-black text-white mt-0.5">
+                    {clientesConMetricas.length}
+                  </p>
                 </div>
                 <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-4">
-                  <span className="text-[10px] font-bold uppercase text-emerald-400">Frecuentes (2+ compras)</span>
+                  <span className="text-[10px] font-bold uppercase text-emerald-400">
+                    Frecuentes (2+ compras)
+                  </span>
                   <p className="text-2xl font-black text-emerald-400 mt-0.5">
                     {clientesConMetricas.filter((c) => c.nivel === "FRECUENTE").length}
                   </p>
                 </div>
                 <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-4">
-                  <span className="text-[10px] font-bold uppercase text-purple-400">VIP Club (4+ compras)</span>
+                  <span className="text-[10px] font-bold uppercase text-purple-400">
+                    VIP Club (4+ compras)
+                  </span>
                   <p className="text-2xl font-black text-purple-400 mt-0.5">
                     {clientesConMetricas.filter((c) => c.nivel === "VIP").length}
                   </p>
@@ -1928,7 +2223,8 @@ export default function UrbanStreetAdminPanel() {
 
               {clientesFiltrados.length === 0 ? (
                 <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-10 text-center text-zinc-500">
-                  No hay clientes registrados con ese criterio. Registra uno nuevo o importa tus compradores desde las facturas.
+                  No hay clientes registrados con ese criterio. Registra uno nuevo o importa tus
+                  compradores desde las facturas.
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1990,7 +2286,8 @@ export default function UrbanStreetAdminPanel() {
                             {c.totalCompras} {c.totalCompras === 1 ? "compra" : "compras"}
                           </span>
                           <span className="text-[11px] font-bold text-emerald-400 block">
-                            ${c.totalInvertido.toLocaleString("es-CO")} COP ({c.totalPrendas} prendas)
+                            ${c.totalInvertido.toLocaleString("es-CO")} COP ({c.totalPrendas}{" "}
+                            prendas)
                           </span>
                         </div>
 
@@ -2029,24 +2326,35 @@ export default function UrbanStreetAdminPanel() {
               </div>
               <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
                 <span className="text-xs text-zinc-400 uppercase font-bold">Ventas Cerradas</span>
-                <p className="text-2xl font-black text-emerald-400 mt-1">{misVentas.ventas_realizadas}</p>
+                <p className="text-2xl font-black text-emerald-400 mt-1">
+                  {misVentas.ventas_realizadas}
+                </p>
               </div>
               <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
-                <span className="text-xs text-zinc-400 uppercase font-bold">Prendas Colocadas</span>
+                <span className="text-xs text-zinc-400 uppercase font-bold">
+                  Prendas Colocadas
+                </span>
                 <p className="text-2xl font-black text-white mt-1">{misVentas.prendas_vendidas}</p>
               </div>
             </div>
           </div>
         )}
 
-        {/* CATÁLOGO ADMIN (CON DESCRIPCIÓN, CATEGORÍA OUTFIT Y FOTOS ILIMITADAS) */}
+        {/* CATÁLOGO ADMIN (COLORES + COLOR PERSONALIZADO + TALLAS POR GÉNERO/PRENDA + STOCK POR COLOR, TALLA Y TOTAL) */}
         {tabActiva === "catalogo" && esAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <form
               onSubmit={crearProducto}
               className="lg:col-span-5 bg-[#121216] border border-purple-500/40 rounded-2xl p-5 sm:p-6 space-y-4"
             >
-              <h2 className="text-lg font-black uppercase text-purple-400">➕ Publicar Nueva Prenda</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-lg font-black uppercase text-purple-400">
+                  ➕ Publicar Nueva Prenda
+                </h2>
+                <span className="bg-purple-600/20 border border-purple-500/40 text-purple-300 text-[10px] font-black uppercase px-2.5 py-1 rounded-full">
+                  Total: {totalUnidadesNuevaPrenda} unid.
+                </span>
+              </div>
 
               <input
                 required
@@ -2071,17 +2379,15 @@ export default function UrbanStreetAdminPanel() {
 
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="text-[10px] font-bold uppercase text-zinc-400 block mb-1">Categoría</label>
+                  <label className="text-[10px] font-bold uppercase text-zinc-400 block mb-1">
+                    Categoría
+                  </label>
                   <select
                     value={prodCategoria}
                     onChange={(e) => {
                       const cat = e.target.value;
                       setProdCategoria(cat);
-                      if (cat === "Jeans" || cat === "Pantalones" || cat === "Cargos") {
-                        setTallasForm(PRESET_TALLAS_JEAN);
-                      } else {
-                        setTallasForm(PRESET_TALLAS_CAMISA);
-                      }
+                      aplicarPresetTallasYGenero(cat, prodGenero);
                     }}
                     className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
                   >
@@ -2091,16 +2397,23 @@ export default function UrbanStreetAdminPanel() {
                     <option value="Chaquetas">Chaquetas</option>
                     <option value="Jeans">Jeans</option>
                     <option value="Cargos">Cargos / Pantalones</option>
+                    <option value="Calzado">Calzado</option>
                     <option value="Outfit">Outfit</option>
                     <option value="Accesorios">Accesorios</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="text-[10px] font-bold uppercase text-zinc-400 block mb-1">Género</label>
+                  <label className="text-[10px] font-bold uppercase text-zinc-400 block mb-1">
+                    Género
+                  </label>
                   <select
                     value={prodGenero}
-                    onChange={(e) => setProdGenero(e.target.value)}
+                    onChange={(e) => {
+                      const gen = e.target.value;
+                      setProdGenero(gen);
+                      aplicarPresetTallasYGenero(prodCategoria, gen);
+                    }}
                     className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
                   >
                     <option value="Unisex">Unisex</option>
@@ -2126,6 +2439,94 @@ export default function UrbanStreetAdminPanel() {
                   onChange={(e) => setProdPrecioDesc(e.target.value)}
                   className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
                 />
+              </div>
+
+              {/* Catálogo de Colores + Color Personalizado */}
+              <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold uppercase text-purple-300">
+                    🎨 Colores de la Prenda:
+                  </span>
+                  <span className="text-[10px] text-zinc-400">
+                    {coloresForm.length} seleccionado(s)
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {CATALOGO_COLORES.map((col) => {
+                    const activo = coloresForm.includes(col.nombre);
+                    return (
+                      <button
+                        key={col.nombre}
+                        type="button"
+                        onClick={() => toggleColorEnFormulario(col.nombre)}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                          activo
+                            ? "bg-purple-600/25 border-purple-500 text-white"
+                            : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-white"
+                        }`}
+                      >
+                        <span
+                          className="w-3 h-3 rounded-full border border-white/30 shrink-0"
+                          style={{ backgroundColor: col.hex }}
+                        />
+                        <span>{col.nombre}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {coloresForm.some(
+                  (c) => !CATALOGO_COLORES.some((base) => base.nombre === c)
+                ) && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {coloresForm
+                      .filter((c) => !CATALOGO_COLORES.some((base) => base.nombre === c))
+                      .map((custom) => (
+                        <span
+                          key={custom}
+                          className="flex items-center gap-1.5 bg-purple-950/50 border border-purple-500/40 text-purple-200 px-2.5 py-1 rounded-lg text-[11px] font-bold"
+                        >
+                          <span
+                            className="w-3 h-3 rounded-full border border-white/30"
+                            style={{ backgroundColor: buscarHexColor(custom) }}
+                          />
+                          <span>{custom}</span>
+                          <button
+                            type="button"
+                            onClick={() => toggleColorEnFormulario(custom)}
+                            className="text-rose-400 font-black ml-0.5"
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      ))}
+                  </div>
+                )}
+
+                <div className="pt-2 border-t border-zinc-800/80 flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <input
+                    type="color"
+                    value={colorPersonalizadoHex}
+                    onChange={(e) => setColorPersonalizadoHex(e.target.value)}
+                    title="Elige tono personalizado"
+                    className="w-9 h-8 rounded cursor-pointer bg-zinc-900 border border-zinc-700 p-0.5 shrink-0"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Color personalizado (Ej: Lavado Vintage, Vino)"
+                    value={colorPersonalizadoNombre}
+                    onChange={(e) => setColorPersonalizadoNombre(e.target.value)}
+                    className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={agregarColorPersonalizadoFormulario}
+                    className="bg-zinc-800 hover:bg-purple-600 text-white font-extrabold uppercase px-3 py-1.5 rounded-lg text-[10px] shrink-0 transition"
+                  >
+                    + Color
+                  </button>
+                </div>
               </div>
 
               {/* Galería ilimitada de fotografías */}
@@ -2205,75 +2606,133 @@ export default function UrbanStreetAdminPanel() {
                 )}
               </div>
 
+              {/* Tallas según género/categoría + Stock por Color, Talla y Total */}
               <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-extrabold uppercase text-purple-300">Tallas y Stock Inicial:</span>
-                  <div className="flex gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setTallasForm(PRESET_TALLAS_CAMISA)}
-                      className="bg-zinc-800 hover:bg-purple-600 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded"
-                    >
-                      👕 Camisas (S-XL)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTallasForm(PRESET_TALLAS_JEAN)}
-                      className="bg-zinc-800 hover:bg-emerald-600 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded"
-                    >
-                      👖 Jeans (28-36)
-                    </button>
-                  </div>
+                  <span className="font-extrabold uppercase text-purple-300">
+                    📏 Stock por Color y Talla:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => aplicarPresetTallasYGenero(prodCategoria, prodGenero)}
+                    className="bg-zinc-800 hover:bg-purple-600 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded transition"
+                  >
+                    ↻ Tallas {prodCategoria} ({prodGenero})
+                  </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2">
-                  {Object.entries(tallasForm).map(([talla, cant]) => (
-                    <div
-                      key={talla}
-                      className="flex items-center justify-between bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1.5"
-                    >
-                      <span className="font-black text-purple-300">{talla}</span>
-                      <div className="flex items-center gap-1.5">
-                        <input
-                          type="number"
-                          min={0}
-                          value={cant}
-                          onChange={(e) =>
-                            setTallasForm((prev) => ({
-                              ...prev,
-                              [talla]: Math.max(0, parseInt(e.target.value, 10) || 0),
-                            }))
-                          }
-                          className="w-14 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-center font-bold"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setTallasForm((prev) => {
-                              const copia = { ...prev };
-                              delete copia[talla];
-                              return copia;
-                            })
-                          }
-                          className="text-rose-400 font-bold"
-                        >
-                          ✕
-                        </button>
+                <div className="flex flex-wrap gap-1.5">
+                  {tallasFormKeys.map((talla) => {
+                    const totalPorTalla = coloresForm.reduce(
+                      (acc, c) => acc + (matrizStockForm[c]?.[talla] ?? 0),
+                      0
+                    );
+                    return (
+                      <div
+                        key={talla}
+                        className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1"
+                      >
+                        <span className="font-black text-purple-300">{talla}</span>
+                        <span className="text-[10px] text-zinc-400">({totalPorTalla})</span>
+                        {tallasFormKeys.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextTallas = { ...tallasForm };
+                              delete nextTallas[talla];
+                              const nextMatriz: Record<string, Record<string, number>> = {};
+                              for (const c of coloresForm) {
+                                const fila = { ...(matrizStockForm[c] || {}) };
+                                delete fila[talla];
+                                nextMatriz[c] = fila;
+                              }
+                              setTallasForm(nextTallas);
+                              setMatrizStockForm(nextMatriz);
+                            }}
+                            className="text-rose-400 font-bold text-[10px]"
+                          >
+                            ✕
+                          </button>
+                        )}
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
+                </div>
+
+                {/* Matriz Color x Talla */}
+                <div className="space-y-2.5 pt-1">
+                  {coloresForm.map((color) => {
+                    const subtotalColor = tallasFormKeys.reduce(
+                      (acc, t) => acc + (matrizStockForm[color]?.[t] ?? 0),
+                      0
+                    );
+                    return (
+                      <div
+                        key={color}
+                        className="bg-zinc-900/90 border border-zinc-800 rounded-xl p-2.5 space-y-2"
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 font-bold text-white">
+                            <span
+                              className="w-3 h-3 rounded-full border border-white/30"
+                              style={{ backgroundColor: buscarHexColor(color) }}
+                            />
+                            <span>{color}</span>
+                          </div>
+                          <span className="text-[11px] font-black text-emerald-400">
+                            {subtotalColor} unid.
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+                          {tallasFormKeys.map((talla) => (
+                            <div
+                              key={`${color}-${talla}`}
+                              className="bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-1 flex items-center justify-between gap-1"
+                            >
+                              <span className="text-[10px] font-black text-purple-300">
+                                {talla}
+                              </span>
+                              <input
+                                type="number"
+                                min={0}
+                                value={matrizStockForm[color]?.[talla] ?? 0}
+                                onChange={(e) =>
+                                  cambiarCeldaMatrizFormulario(
+                                    color,
+                                    talla,
+                                    parseInt(e.target.value, 10) || 0
+                                  )
+                                }
+                                className="w-11 bg-transparent text-right font-bold text-xs focus:outline-none"
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="flex justify-between items-center bg-purple-950/30 border border-purple-500/30 rounded-lg px-3 py-2 font-black">
+                  <span className="text-purple-200 uppercase text-[11px]">
+                    Stock Total de la Prenda:
+                  </span>
+                  <span className="text-sm text-purple-300">
+                    {totalUnidadesNuevaPrenda} unidades
+                  </span>
                 </div>
 
                 <div className="flex gap-1.5 pt-1">
                   <input
-                    placeholder="Otra talla (Ej: XXL, 38 o ÚNICA)"
+                    placeholder="Agregar talla extra (Ej: XXL, 38 o ÚNICA)"
                     value={nuevaTallaKey}
                     onChange={(e) => setNuevaTallaKey(e.target.value.toUpperCase())}
                     className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1 text-xs"
                   />
                   <input
                     type="number"
-                    min={1}
+                    min={0}
                     value={nuevaTallaCant}
                     onChange={(e) => setNuevaTallaCant(e.target.value)}
                     className="w-16 bg-zinc-900 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-center"
@@ -2281,11 +2740,24 @@ export default function UrbanStreetAdminPanel() {
                   <button
                     type="button"
                     onClick={() => {
-                      if (!nuevaTallaKey.trim()) return;
-                      setTallasForm((prev) => ({
-                        ...prev,
-                        [nuevaTallaKey.trim()]: Math.max(0, parseInt(nuevaTallaCant, 10) || 0),
-                      }));
+                      const tKey = nuevaTallaKey.trim();
+                      if (!tKey) return;
+                      const cantIni = Math.max(0, parseInt(nuevaTallaCant, 10) || 0);
+                      const siguienteMatriz = { ...matrizStockForm };
+                      coloresForm.forEach((col, i) => {
+                        siguienteMatriz[col] = {
+                          ...(siguienteMatriz[col] || {}),
+                          [tKey]: i === 0 ? cantIni : 0,
+                        };
+                      });
+                      const siguienteTallas = { ...tallasForm };
+                      setMatrizStockForm(siguienteMatriz);
+                      setTallasForm(
+                        consolidarTallasDesdeMatriz(siguienteMatriz, [
+                          ...Object.keys(siguienteTallas),
+                          tKey,
+                        ])
+                      );
                       setNuevaTallaKey("");
                     }}
                     className="bg-zinc-800 hover:bg-zinc-700 px-3 rounded-lg font-bold"
@@ -2297,7 +2769,11 @@ export default function UrbanStreetAdminPanel() {
 
               <div className="flex flex-wrap gap-4 text-xs">
                 <label className="flex items-center gap-2 cursor-pointer">
-                  <input type="checkbox" checked={prodDrop} onChange={(e) => setProdDrop(e.target.checked)} />
+                  <input
+                    type="checkbox"
+                    checked={prodDrop}
+                    onChange={(e) => setProdDrop(e.target.checked)}
+                  />
                   <span>Drop Exclusivo</span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer">
@@ -2315,7 +2791,7 @@ export default function UrbanStreetAdminPanel() {
                 disabled={subiendoMediaProd}
                 className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3 rounded-xl text-xs"
               >
-                Publicar Prenda en Tienda →
+                Publicar Prenda en Tienda ({totalUnidadesNuevaPrenda} unid.) →
               </button>
             </form>
 
@@ -2328,6 +2804,17 @@ export default function UrbanStreetAdminPanel() {
                   descripcion: p.descripcion || "",
                 };
                 const galeriaProd = obtenerGaleriaProducto(p);
+                const stockMapProd = stockEditando[p.id] || p.tallas_stock;
+                const tallasProdKeys = Object.keys(stockMapProd);
+                const coloresProd = coloresEditando[p.id] || p.colores || ["Negro Carbón"];
+                const matrizProd =
+                  matrizEditando[p.id] ||
+                  construirMatrizInicial(coloresProd, stockMapProd, p.stock_por_color_talla);
+                const totalStockProd =
+                  matrizEditando[p.id] || p.stock_por_color_talla
+                    ? calcularStockTotalMatriz(matrizProd)
+                    : calcularStockTotalPlano(stockMapProd);
+                const customInput = nuevoColorProd[p.id] || { nombre: "", hex: "#9333EA" };
 
                 return (
                   <div
@@ -2349,7 +2836,7 @@ export default function UrbanStreetAdminPanel() {
                         )}
                         <div>
                           <span className="text-[10px] font-bold uppercase text-purple-400">
-                            {p.id} • {p.categoria} • {p.genero} • {galeriaProd.length} foto(s)
+                            {p.id} • {p.categoria} • {p.genero} • {totalStockProd} unid. totales
                           </span>
                           <h3 className="text-sm font-black">{p.nombre}</h3>
                           <p className="text-zinc-300 font-bold">
@@ -2364,11 +2851,15 @@ export default function UrbanStreetAdminPanel() {
                             actualizarProductoParcial(
                               p.id,
                               { activo: !p.activo },
-                              p.activo ? "Prenda ocultada de la tienda." : "Prenda activada en tienda."
+                              p.activo
+                                ? "Prenda ocultada de la tienda."
+                                : "Prenda activada en tienda."
                             )
                           }
                           className={`px-2.5 py-1 rounded-lg font-extrabold uppercase ${
-                            p.activo ? "bg-emerald-600/20 text-emerald-300" : "bg-rose-600/20 text-rose-300"
+                            p.activo
+                              ? "bg-emerald-600/20 text-emerald-300"
+                              : "bg-rose-600/20 text-rose-300"
                           }`}
                         >
                           {p.activo ? "● Visible" : "○ Oculto"}
@@ -2400,14 +2891,16 @@ export default function UrbanStreetAdminPanel() {
                       </div>
                     </div>
 
-                    {/* Galería de fotos del producto + botón para seguir subiendo sin límite */}
+                    {/* Galería de fotos del producto */}
                     <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-2.5 space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[10px] font-bold uppercase text-zinc-400">
                           Galería de Fotos ({galeriaProd.length})
                         </span>
                         <label className="cursor-pointer bg-zinc-900 hover:bg-purple-600/30 border border-zinc-700 hover:border-purple-500 text-purple-300 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-lg">
-                          {subiendoExtraProdId === p.id ? "⏳ Subiendo..." : "+ Añadir más fotos"}
+                          {subiendoExtraProdId === p.id
+                            ? "⏳ Subiendo..."
+                            : "+ Añadir más fotos"}
                           <input
                             type="file"
                             accept="image/*"
@@ -2449,7 +2942,7 @@ export default function UrbanStreetAdminPanel() {
                       )}
                     </div>
 
-                    {/* Edición de descripción, stock y precios */}
+                    {/* Edición de descripción, colores, stock por color/talla y precios */}
                     <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 space-y-3">
                       <div>
                         <span className="text-[10px] text-zinc-400 block mb-1">Descripción:</span>
@@ -2467,30 +2960,98 @@ export default function UrbanStreetAdminPanel() {
                         />
                       </div>
 
-                      <div className="flex flex-wrap gap-2">
-                        {Object.entries(stockEditando[p.id] || p.tallas_stock).map(([talla, cant]) => (
-                          <div
-                            key={talla}
-                            className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 px-2.5 py-1 rounded-lg"
-                          >
-                            <span className="font-black text-purple-300">{talla}:</span>
+                      {/* Colores y stock por color y talla */}
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[10px] font-extrabold uppercase text-purple-300">
+                            Stock por Color y Talla (Total: {totalStockProd} unid.)
+                          </span>
+                          <div className="flex items-center gap-1.5">
                             <input
-                              type="number"
-                              min={0}
-                              value={cant}
+                              type="color"
+                              value={customInput.hex}
                               onChange={(e) =>
-                                setStockEditando((prev) => ({
+                                setNuevoColorProd((prev) => ({
                                   ...prev,
-                                  [p.id]: {
-                                    ...(prev[p.id] || p.tallas_stock),
-                                    [talla]: Math.max(0, parseInt(e.target.value, 10) || 0),
-                                  },
+                                  [p.id]: { ...customInput, hex: e.target.value },
                                 }))
                               }
-                              className="w-12 bg-zinc-950 border border-zinc-700 rounded px-1 py-0.5 text-center font-bold"
+                              className="w-6 h-6 rounded bg-zinc-900 border border-zinc-700 p-0.5 cursor-pointer"
                             />
+                            <input
+                              type="text"
+                              placeholder="Nuevo color..."
+                              value={customInput.nombre}
+                              onChange={(e) =>
+                                setNuevoColorProd((prev) => ({
+                                  ...prev,
+                                  [p.id]: { ...customInput, nombre: e.target.value },
+                                }))
+                              }
+                              className="w-28 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => agregarColorPersonalizadoProducto(p)}
+                              className="bg-zinc-800 hover:bg-purple-600 text-[10px] font-extrabold uppercase px-2 py-1 rounded"
+                            >
+                              + Color
+                            </button>
                           </div>
-                        ))}
+                        </div>
+
+                        {coloresProd.map((color) => {
+                          const subColor = tallasProdKeys.reduce(
+                            (acc, t) => acc + (matrizProd[color]?.[t] ?? 0),
+                            0
+                          );
+                          return (
+                            <div
+                              key={color}
+                              className="bg-zinc-900 border border-zinc-800 rounded-lg p-2 space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="flex items-center gap-1.5 font-bold text-zinc-200">
+                                  <span
+                                    className="w-2.5 h-2.5 rounded-full border border-white/30"
+                                    style={{ backgroundColor: buscarHexColor(color) }}
+                                  />
+                                  {color}
+                                </span>
+                                <span className="text-[10px] font-black text-emerald-400">
+                                  {subColor} unid.
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {tallasProdKeys.map((talla) => (
+                                  <div
+                                    key={`${color}-${talla}`}
+                                    className="flex items-center gap-1 bg-zinc-950 border border-zinc-800 px-2 py-0.5 rounded"
+                                  >
+                                    <span className="font-black text-purple-300 text-[10px]">
+                                      {talla}:
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      value={matrizProd[color]?.[talla] ?? 0}
+                                      onChange={(e) =>
+                                        cambiarCeldaMatrizProducto(
+                                          p.id,
+                                          color,
+                                          talla,
+                                          parseInt(e.target.value, 10) || 0,
+                                          tallasProdKeys
+                                        )
+                                      }
+                                      className="w-11 bg-transparent text-right font-bold text-[11px] focus:outline-none"
+                                    />
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
 
                       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 items-center pt-1 border-t border-zinc-800/80">
@@ -2509,7 +3070,9 @@ export default function UrbanStreetAdminPanel() {
                           />
                         </div>
                         <div>
-                          <span className="text-[10px] text-zinc-400 block">Oferta COP (vacío = sin):</span>
+                          <span className="text-[10px] text-zinc-400 block">
+                            Oferta COP (vacío = sin):
+                          </span>
                           <input
                             type="number"
                             value={editPrecio.oferta}
@@ -2528,15 +3091,20 @@ export default function UrbanStreetAdminPanel() {
                             const of = editPrecio.oferta.trim()
                               ? parseInt(editPrecio.oferta, 10)
                               : null;
+                            const tallasActualizadas =
+                              stockEditando[p.id] ||
+                              consolidarTallasDesdeMatriz(matrizProd, tallasProdKeys);
                             actualizarProductoParcial(
                               p.id,
                               {
-                                tallas_stock: stockEditando[p.id] || p.tallas_stock,
+                                tallas_stock: tallasActualizadas,
+                                colores: coloresProd,
+                                stock_por_color_talla: matrizProd,
                                 precio: pr,
                                 precio_descuento: of,
                                 descripcion: editPrecio.descripcion,
                               },
-                              `✅ Cambios guardados para ${p.nombre}.`
+                              `✅ Cambios guardados para ${p.nombre} (${totalStockProd} unid.).`
                             );
                           }}
                           className="col-span-2 sm:col-span-1 bg-purple-600/30 hover:bg-purple-600 border border-purple-500/40 text-purple-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg transition self-end"
@@ -2559,7 +3127,9 @@ export default function UrbanStreetAdminPanel() {
               onSubmit={guardarColeccion}
               className="bg-[#121216] border border-zinc-800 rounded-2xl p-6 space-y-4 text-xs"
             >
-              <h2 className="text-lg font-black uppercase text-purple-400">🔥 Banner Nueva Colección</h2>
+              <h2 className="text-lg font-black uppercase text-purple-400">
+                🔥 Banner Nueva Colección
+              </h2>
               <input
                 value={coleccion.titulo}
                 onChange={(e) => setColeccion({ ...coleccion, titulo: e.target.value })}
@@ -2586,7 +3156,9 @@ export default function UrbanStreetAdminPanel() {
                 className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
               />
               <div>
-                <label className="font-bold text-zinc-400 block mb-1">Imagen o Video del Banner:</label>
+                <label className="font-bold text-zinc-400 block mb-1">
+                  Imagen o Video del Banner:
+                </label>
                 <input
                   type="file"
                   accept="image/*,video/*"
@@ -2632,7 +3204,9 @@ export default function UrbanStreetAdminPanel() {
                   <label className="text-zinc-400 block mb-1">Tipo descuento</label>
                   <select
                     value={reglaDescuento.tipo_descuento}
-                    onChange={(e) => setReglaDescuento({ ...reglaDescuento, tipo_descuento: e.target.value })}
+                    onChange={(e) =>
+                      setReglaDescuento({ ...reglaDescuento, tipo_descuento: e.target.value })
+                    }
                     className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
                   >
                     <option value="PORCENTAJE">Porcentaje (%)</option>
@@ -2645,7 +3219,10 @@ export default function UrbanStreetAdminPanel() {
                     type="number"
                     value={reglaDescuento.valor_descuento}
                     onChange={(e) =>
-                      setReglaDescuento({ ...reglaDescuento, valor_descuento: Number(e.target.value) })
+                      setReglaDescuento({
+                        ...reglaDescuento,
+                        valor_descuento: Number(e.target.value),
+                      })
                     }
                     className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
                   />
@@ -2656,7 +3233,10 @@ export default function UrbanStreetAdminPanel() {
                     type="number"
                     value={reglaDescuento.cantidad_minima_prendas}
                     onChange={(e) =>
-                      setReglaDescuento({ ...reglaDescuento, cantidad_minima_prendas: Number(e.target.value) })
+                      setReglaDescuento({
+                        ...reglaDescuento,
+                        cantidad_minima_prendas: Number(e.target.value),
+                      })
                     }
                     className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
                   />
@@ -2667,7 +3247,10 @@ export default function UrbanStreetAdminPanel() {
                     type="number"
                     value={reglaDescuento.envio_gratis_desde_cop}
                     onChange={(e) =>
-                      setReglaDescuento({ ...reglaDescuento, envio_gratis_desde_cop: Number(e.target.value) })
+                      setReglaDescuento({
+                        ...reglaDescuento,
+                        envio_gratis_desde_cop: Number(e.target.value),
+                      })
                     }
                     className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
                   />
@@ -2675,13 +3258,17 @@ export default function UrbanStreetAdminPanel() {
               </div>
               <input
                 value={reglaDescuento.codigo_cupon}
-                onChange={(e) => setReglaDescuento({ ...reglaDescuento, codigo_cupon: e.target.value.toUpperCase() })}
+                onChange={(e) =>
+                  setReglaDescuento({ ...reglaDescuento, codigo_cupon: e.target.value.toUpperCase() })
+                }
                 placeholder="Código cupón (Ej: URBANVIP)"
                 className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 uppercase font-bold"
               />
               <input
                 value={reglaDescuento.mensaje_promo}
-                onChange={(e) => setReglaDescuento({ ...reglaDescuento, mensaje_promo: e.target.value })}
+                onChange={(e) =>
+                  setReglaDescuento({ ...reglaDescuento, mensaje_promo: e.target.value })
+                }
                 placeholder="Mensaje promocional"
                 className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
               />
@@ -2706,11 +3293,15 @@ export default function UrbanStreetAdminPanel() {
                 <span className="text-[10px] font-black uppercase tracking-widest text-purple-400">
                   Control de Accesos
                 </span>
-                <h2 className="text-lg font-black uppercase mt-0.5">➕ Crear Administrador o Vendedor</h2>
+                <h2 className="text-lg font-black uppercase mt-0.5">
+                  ➕ Crear Administrador o Vendedor
+                </h2>
               </div>
 
               <div>
-                <label className="text-zinc-400 font-bold block mb-1">Nombre completo del integrante:</label>
+                <label className="text-zinc-400 font-bold block mb-1">
+                  Nombre completo del integrante:
+                </label>
                 <input
                   required
                   placeholder="Ej: Laura Gómez"
@@ -2727,13 +3318,19 @@ export default function UrbanStreetAdminPanel() {
                   onChange={(e) => setStaffRol(e.target.value as "VENDEDOR" | "ADMIN")}
                   className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 font-bold"
                 >
-                  <option value="VENDEDOR">🛍️ VENDEDOR (Ventas WhatsApp, Clientes, Pedidos y Mis Ventas)</option>
-                  <option value="ADMIN">👑 ADMINISTRADOR (Acceso Total, Catálogo, Dashboard y Equipo)</option>
+                  <option value="VENDEDOR">
+                    🛍️ VENDEDOR (Ventas WhatsApp, Clientes, Pedidos y Mis Ventas)
+                  </option>
+                  <option value="ADMIN">
+                    👑 ADMINISTRADOR (Acceso Total, Catálogo, Dashboard y Equipo)
+                  </option>
                 </select>
               </div>
 
               <div>
-                <label className="text-zinc-400 font-bold block mb-1">Clave / Token de acceso personal:</label>
+                <label className="text-zinc-400 font-bold block mb-1">
+                  Clave / Token de acceso personal:
+                </label>
                 <input
                   required
                   placeholder="Ej: ADMIN-LAURA-2026 o VENDEDOR-02"
@@ -2854,7 +3451,10 @@ export default function UrbanStreetAdminPanel() {
               >
                 Cancelar
               </button>
-              <button type="submit" className="bg-rose-600 px-4 py-2 rounded-lg font-extrabold uppercase">
+              <button
+                type="submit"
+                className="bg-rose-600 px-4 py-2 rounded-lg font-extrabold uppercase"
+              >
                 Confirmar Anulación
               </button>
             </div>

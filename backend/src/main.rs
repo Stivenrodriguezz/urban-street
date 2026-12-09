@@ -23,7 +23,7 @@ use tower_http::{
 };
 
 // ============================================================================
-// MODELOS DE DATOS URBAN STREET (v5.5 - Galería Múltiple + CRM Sincronizado)
+// MODELOS DE DATOS URBAN STREET (v5.6 - Colores + Tallas + Stock por Color)
 // ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Producto {
@@ -41,9 +41,124 @@ pub struct Producto {
     pub ultimas_unidades: bool,
     pub tallas_stock: HashMap<String, u32>,
     #[serde(default)]
+    pub colores: Vec<String>,
+    #[serde(default)]
+    pub colores_stock: HashMap<String, HashMap<String, u32>>,
+    #[serde(default)]
     pub imagen_url: String,
     #[serde(default)]
     pub imagenes: Vec<String>,
+}
+
+fn consolidar_stock_desde_colores(
+    tallas_base: &HashMap<String, u32>,
+    colores: &[String],
+    colores_stock: &HashMap<String, HashMap<String, u32>>,
+) -> (Vec<String>, HashMap<String, HashMap<String, u32>>, HashMap<String, u32>) {
+    let mut lista_colores: Vec<String> = Vec::new();
+    for c in colores {
+        let limpio = c.trim().to_string();
+        if !limpio.is_empty() && !lista_colores.iter().any(|x| x.eq_ignore_ascii_case(&limpio)) {
+            lista_colores.push(limpio);
+        }
+    }
+    for k in colores_stock.keys() {
+        let limpio = k.trim().to_string();
+        if !limpio.is_empty() && !lista_colores.iter().any(|x| x.eq_ignore_ascii_case(&limpio)) {
+            lista_colores.push(limpio);
+        }
+    }
+
+    if !colores_stock.is_empty() {
+        let mut mapa_colores_limpio: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        let mut acumulado_tallas: HashMap<String, u32> = HashMap::new();
+
+        for c in &lista_colores {
+            if let Some(tallas_c) = colores_stock.get(c) {
+                let mut limpias: HashMap<String, u32> = HashMap::new();
+                for (t, cant) in tallas_c {
+                    let t_limpia = t.trim().to_string();
+                    if !t_limpia.is_empty() {
+                        limpias.insert(t_limpia.clone(), *cant);
+                        *acumulado_tallas.entry(t_limpia).or_insert(0) += *cant;
+                    }
+                }
+                mapa_colores_limpio.insert(c.clone(), limpias);
+            } else {
+                let mut default_tallas = HashMap::new();
+                for (t, cant) in tallas_base {
+                    default_tallas.insert(t.clone(), *cant);
+                    *acumulado_tallas.entry(t.clone()).or_insert(0) += *cant;
+                }
+                mapa_colores_limpio.insert(c.clone(), default_tallas);
+            }
+        }
+
+        return (lista_colores, mapa_colores_limpio, acumulado_tallas);
+    }
+
+    let mut mapa_colores: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    for c in &lista_colores {
+        mapa_colores.insert(c.clone(), tallas_base.clone());
+    }
+
+    (lista_colores, mapa_colores, tallas_base.clone())
+}
+
+fn descontar_stock_producto(
+    p: &mut Producto,
+    talla: &str,
+    color_opt: Option<&str>,
+    cantidad: u32,
+) -> Result<(), String> {
+    let total_talla = p.tallas_stock.get(talla).copied().unwrap_or(0);
+    if total_talla < cantidad {
+        return Err(format!(
+            "Stock insuficiente para {} en talla {}.",
+            p.nombre, talla
+        ));
+    }
+
+    if let Some(col) = color_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(mapa_tallas) = p.colores_stock.get_mut(col) {
+            let disp_color = mapa_tallas.get(talla).copied().unwrap_or(0);
+            if disp_color < cantidad {
+                return Err(format!(
+                    "Stock insuficiente para {} en color {} y talla {}.",
+                    p.nombre, col, talla
+                ));
+            }
+            if let Some(cant_mut) = mapa_tallas.get_mut(talla) {
+                *cant_mut = cant_mut.saturating_sub(cantidad);
+            }
+        }
+    }
+
+    if let Some(cant_talla) = p.tallas_stock.get_mut(talla) {
+        *cant_talla = cant_talla.saturating_sub(cantidad);
+    }
+
+    Ok(())
+}
+
+fn reintegrar_stock_producto(
+    p: &mut Producto,
+    talla: &str,
+    color_opt: Option<&str>,
+    cantidad: u32,
+) {
+    let entry_talla = p.tallas_stock.entry(talla.to_string()).or_insert(0);
+    *entry_talla += cantidad;
+
+    if let Some(col) = color_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let entry_color = p
+            .colores_stock
+            .entry(col.to_string())
+            .or_default()
+            .entry(talla.to_string())
+            .or_insert(0);
+        *entry_color += cantidad;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +243,8 @@ pub struct ItemFactura {
     pub nombre: String,
     pub categoria: String,
     pub talla: String,
+    #[serde(default)]
+    pub color: String,
     pub cantidad: u32,
     pub precio_unitario: u64,
 }
@@ -183,6 +300,8 @@ pub struct ReservaTemporal {
     pub reserva_id: String,
     pub producto_id: String,
     pub talla: String,
+    #[serde(default)]
+    pub color: String,
     pub cantidad: u32,
     pub expira_timestamp: i64,
 }
@@ -234,6 +353,16 @@ impl AppState {
                             p.imagenes.push(p.imagen_url.clone());
                         } else if !p.imagenes.is_empty() && p.imagen_url.is_empty() {
                             p.imagen_url = p.imagenes[0].clone();
+                        }
+                        let (cols, col_stock, tallas_acc) = consolidar_stock_desde_colores(
+                            &p.tallas_stock,
+                            &p.colores,
+                            &p.colores_stock,
+                        );
+                        p.colores = cols;
+                        p.colores_stock = col_stock;
+                        if !tallas_acc.is_empty() {
+                            p.tallas_stock = tallas_acc;
                         }
                     }
                     *self.productos.write().unwrap() = lista;
@@ -601,7 +730,12 @@ struct CrearProductoReq {
     es_drop_exclusivo: bool,
     #[serde(default)]
     ultimas_unidades: bool,
+    #[serde(default)]
     tallas_stock: HashMap<String, u32>,
+    #[serde(default)]
+    colores: Vec<String>,
+    #[serde(default)]
+    colores_stock: HashMap<String, HashMap<String, u32>>,
     #[serde(default)]
     imagen_url: String,
     #[serde(default)]
@@ -617,6 +751,8 @@ struct ActualizarProductoReq {
     activo: Option<bool>,
     ultimas_unidades: Option<bool>,
     tallas_stock: Option<HashMap<String, u32>>,
+    colores: Option<Vec<String>>,
+    colores_stock: Option<HashMap<String, HashMap<String, u32>>>,
     precio: Option<u64>,
     precio_descuento: Option<Option<u64>>,
     imagen_url: Option<String>,
@@ -645,6 +781,8 @@ struct CotizarEnvioResp {
 struct ReservaReq {
     producto_id: String,
     talla: String,
+    #[serde(default)]
+    color: String,
     cantidad: u32,
 }
 
@@ -652,6 +790,8 @@ struct ReservaReq {
 struct ItemOrdenReq {
     producto_id: String,
     talla: String,
+    #[serde(default)]
+    color: String,
     cantidad: u32,
 }
 
@@ -941,8 +1081,16 @@ fn limpiar_reservas_vencidas(state: &AppState) {
     reservas.retain(|r| {
         if r.expira_timestamp <= ahora {
             if let Some(p) = productos.iter_mut().find(|p| p.id == r.producto_id) {
-                let entry = p.tallas_stock.entry(r.talla.clone()).or_insert(0);
-                *entry += r.cantidad;
+                reintegrar_stock_producto(
+                    p,
+                    &r.talla,
+                    if r.color.trim().is_empty() {
+                        None
+                    } else {
+                        Some(r.color.as_str())
+                    },
+                    r.cantidad,
+                );
             }
             false
         } else {
@@ -1032,33 +1180,36 @@ async fn reservar_talla_10min(
     Json(req): Json<ReservaReq>,
 ) -> impl IntoResponse {
     limpiar_reservas_vencidas(&state);
+    let color_limpio = req.color.trim().to_string();
     let mut prods = state.productos.write().unwrap();
     if let Some(p) = prods
         .iter_mut()
         .find(|p| p.id == req.producto_id && p.activo)
     {
-        let stock = p.tallas_stock.get_mut(&req.talla);
-        if let Some(cant) = stock {
-            if *cant >= req.cantidad {
-                *cant -= req.cantidad;
-                let reserva_id = format!("RES-{}", Local::now().timestamp() % 100000);
-                state.reservas.write().unwrap().push(ReservaTemporal {
-                    reserva_id: reserva_id.clone(),
-                    producto_id: req.producto_id,
-                    talla: req.talla,
-                    cantidad: req.cantidad,
-                    expira_timestamp: (Local::now() + Duration::minutes(10)).timestamp(),
-                });
-                return (
-                    StatusCode::OK,
-                    Json(json!({ "reserva_id": reserva_id, "minutos": 10 })),
-                )
-                    .into_response();
-            }
+        let col_opt = if color_limpio.is_empty() {
+            None
+        } else {
+            Some(color_limpio.as_str())
+        };
+        if descontar_stock_producto(p, &req.talla, col_opt, req.cantidad).is_ok() {
+            let reserva_id = format!("RES-{}", Local::now().timestamp() % 100000);
+            state.reservas.write().unwrap().push(ReservaTemporal {
+                reserva_id: reserva_id.clone(),
+                producto_id: req.producto_id,
+                talla: req.talla,
+                color: color_limpio,
+                cantidad: req.cantidad,
+                expira_timestamp: (Local::now() + Duration::minutes(10)).timestamp(),
+            });
+            return (
+                StatusCode::OK,
+                Json(json!({ "reserva_id": reserva_id, "minutos": 10 })),
+            )
+                .into_response();
         }
         return (
             StatusCode::BAD_REQUEST,
-            "No hay unidades suficientes en esa talla.",
+            "No hay unidades suficientes en ese color o talla.",
         )
             .into_response();
     }
@@ -1092,14 +1243,16 @@ async fn crear_orden(
                 Some(prod) => prod,
                 None => return (StatusCode::NOT_FOUND, "Producto no encontrado.").into_response(),
             };
-            let stock = p.tallas_stock.get(&item.talla).copied().unwrap_or(0);
-            if stock < item.cantidad {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("Stock insuficiente para {} en talla {}.", p.nombre, item.talla),
-                )
-                    .into_response();
+            let color_limpio = item.color.trim().to_string();
+            let col_opt = if color_limpio.is_empty() {
+                None
+            } else {
+                Some(color_limpio.as_str())
+            };
+            if let Err(err_msg) = descontar_stock_producto(p, &item.talla, col_opt, item.cantidad) {
+                return (StatusCode::BAD_REQUEST, err_msg).into_response();
             }
+
             let precio_unit = p.precio_descuento.unwrap_or(p.precio);
             subtotal_prendas += precio_unit * (item.cantidad as u64);
             total_prendas += item.cantidad;
@@ -1108,18 +1261,11 @@ async fn crear_orden(
                 nombre: p.nombre.clone(),
                 categoria: p.categoria.clone(),
                 talla: item.talla.clone(),
+                color: color_limpio,
                 cantidad: item.cantidad,
                 precio_unitario: precio_unit,
             });
-        }
-
-        for item in &req.items {
-            if let Some(p) = prods.iter_mut().find(|p| p.id == item.producto_id) {
-                if let Some(c) = p.tallas_stock.get_mut(&item.talla) {
-                    *c = c.saturating_sub(item.cantidad);
-                }
-                productos_modificados.push(p.clone());
-            }
+            productos_modificados.push(p.clone());
         }
     }
 
@@ -1201,7 +1347,13 @@ async fn crear_orden(
 
     let detalle_items = items_factura
         .iter()
-        .map(|i| format!("{} ({}) x{}", i.nombre, i.talla, i.cantidad))
+        .map(|i| {
+            if i.color.trim().is_empty() {
+                format!("{} ({}) x{}", i.nombre, i.talla, i.cantidad)
+            } else {
+                format!("{} [{}] ({}) x{}", i.nombre, i.color, i.talla, i.cantidad)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -1338,8 +1490,16 @@ async fn verificar_wompi_tx(
                         let mut prods = state.productos.write().unwrap();
                         for it in devolver_stock {
                             if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
-                                let e = p.tallas_stock.entry(it.talla).or_insert(0);
-                                *e += it.cantidad;
+                                reintegrar_stock_producto(
+                                    p,
+                                    &it.talla,
+                                    if it.color.trim().is_empty() {
+                                        None
+                                    } else {
+                                        Some(it.color.as_str())
+                                    },
+                                    it.cantidad,
+                                );
                                 prods_mod.push(p.clone());
                             }
                         }
@@ -1383,8 +1543,16 @@ async fn webhook_pagos_local(
             let mut prods = state.productos.write().unwrap();
             for it in devolver_stock {
                 if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
-                    let e = p.tallas_stock.entry(it.talla).or_insert(0);
-                    *e += it.cantidad;
+                    reintegrar_stock_producto(
+                        p,
+                        &it.talla,
+                        if it.color.trim().is_empty() {
+                            None
+                        } else {
+                            Some(it.color.as_str())
+                        },
+                        it.cantidad,
+                    );
                     prods_mod.push(p.clone());
                 }
             }
@@ -1507,7 +1675,9 @@ async fn bot_whatsapp_ia(
             let busca_top = msg_low.contains("camis")
                 || msg_low.contains("hoodie")
                 || msg_low.contains("buzo")
-                || msg_low.contains("chaqueta");
+                || msg_low.contains("chaqueta")
+                || msg_low.contains("blusa")
+                || msg_low.contains("vestido");
             let es_jean = es_categoria_jean(&p.categoria, &p.nombre);
 
             let cat_ok = if busca_jean && !busca_top {
@@ -1518,7 +1688,10 @@ async fn bot_whatsapp_ia(
                 true
             };
 
-            let texto_prod = format!("{} {} {}", p.nombre, p.categoria, p.descripcion).to_lowercase();
+            let colores_txt = p.colores.join(" ").to_lowercase();
+            let texto_prod =
+                format!("{} {} {} {}", p.nombre, p.categoria, p.descripcion, colores_txt)
+                    .to_lowercase();
             let color_ok = if !color_pref.is_empty() {
                 texto_prod.contains(&color_pref)
             } else {
@@ -1765,6 +1938,9 @@ async fn admin_crear_producto(
         imagen_url = imagenes[0].clone();
     }
 
+    let (colores, colores_stock, tallas_stock) =
+        consolidar_stock_desde_colores(&req.tallas_stock, &req.colores, &req.colores_stock);
+
     let nuevo = {
         let mut prods = state.productos.write().unwrap();
         let id = format!("US-PROD-{:04}", Local::now().timestamp() % 10000);
@@ -1779,7 +1955,9 @@ async fn admin_crear_producto(
             es_drop_exclusivo: req.es_drop_exclusivo,
             activo: true,
             ultimas_unidades: req.ultimas_unidades,
-            tallas_stock: req.tallas_stock,
+            tallas_stock,
+            colores,
+            colores_stock,
             imagen_url,
             imagenes,
         };
@@ -1822,6 +2000,17 @@ async fn admin_actualizar_producto(
             }
             if let Some(st) = req.tallas_stock {
                 p.tallas_stock = st;
+            }
+            if req.colores.is_some() || req.colores_stock.is_some() {
+                let cols_in = req.colores.unwrap_or_else(|| p.colores.clone());
+                let col_stock_in = req.colores_stock.unwrap_or_else(|| p.colores_stock.clone());
+                let (cols, col_stock, tallas_acc) =
+                    consolidar_stock_desde_colores(&p.tallas_stock, &cols_in, &col_stock_in);
+                p.colores = cols;
+                p.colores_stock = col_stock;
+                if !tallas_acc.is_empty() {
+                    p.tallas_stock = tallas_acc;
+                }
             }
             if let Some(pr) = req.precio {
                 p.precio = pr;
@@ -2280,8 +2469,16 @@ async fn staff_anular_factura(
             let mut prods = state.productos.write().unwrap();
             for it in devolver {
                 if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
-                    let e = p.tallas_stock.entry(it.talla).or_insert(0);
-                    *e += it.cantidad;
+                    reintegrar_stock_producto(
+                        p,
+                        &it.talla,
+                        if it.color.trim().is_empty() {
+                            None
+                        } else {
+                            Some(it.color.as_str())
+                        },
+                        it.cantidad,
+                    );
                     prods_mod.push(p.clone());
                 }
             }
@@ -2327,6 +2524,17 @@ async fn main() {
     tallas_jean.insert("34".to_string(), 6);
     tallas_jean.insert("36".to_string(), 3);
 
+    let (cols_hoodie, col_stock_hoodie, _) = consolidar_stock_desde_colores(
+        &tallas_camisa,
+        &vec!["Negro Carbón".to_string(), "Morado Imperial".to_string()],
+        &HashMap::new(),
+    );
+    let (cols_jean, col_stock_jean, _) = consolidar_stock_desde_colores(
+        &tallas_jean,
+        &vec!["Negro Carbón".to_string(), "Gris Humo".to_string()],
+        &HashMap::new(),
+    );
+
     let productos_semilla = vec![
         Producto {
             id: "US-PROD-001".to_string(),
@@ -2340,6 +2548,8 @@ async fn main() {
             activo: true,
             ultimas_unidades: false,
             tallas_stock: tallas_camisa,
+            colores: cols_hoodie,
+            colores_stock: col_stock_hoodie,
             imagen_url: String::new(),
             imagenes: Vec::new(),
         },
@@ -2355,6 +2565,8 @@ async fn main() {
             activo: true,
             ultimas_unidades: true,
             tallas_stock: tallas_jean,
+            colores: cols_jean,
+            colores_stock: col_stock_jean,
             imagen_url: String::new(),
             imagenes: Vec::new(),
         },
