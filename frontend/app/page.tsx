@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 interface Producto {
   id: string;
   nombre: string;
+  descripcion?: string;
   categoria: string;
   genero: string;
   precio: number;
@@ -13,6 +14,7 @@ interface Producto {
   ultimas_unidades: boolean;
   tallas_stock: Record<string, number>;
   imagen_url: string;
+  imagenes?: string[];
 }
 
 interface NuevaColeccionConfig {
@@ -103,13 +105,25 @@ const ORDEN_TALLAS_CAMISA = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "3XL"];
 
 function resolverUrlMedia(url?: string | null): string {
   if (!url) return "";
-  if (url.startsWith("http://localhost:8080")) {
-    return url.replace("http://localhost:8080", API_URL);
+  const limpia = url.trim();
+  if (limpia.startsWith("http://localhost:8080")) {
+    return limpia.replace("http://localhost:8080", API_URL);
   }
-  if (url.startsWith("/")) {
-    return `${API_URL}${url}`;
+  if (limpia.startsWith("http://127.0.0.1:8080")) {
+    return limpia.replace("http://127.0.0.1:8080", API_URL);
   }
-  return url;
+  if (limpia.startsWith("/")) {
+    return `${API_URL}${limpia}`;
+  }
+  return limpia;
+}
+
+function obtenerGaleriaProducto(prod: Producto): string[] {
+  const lista = Array.isArray(prod.imagenes) ? prod.imagenes.filter(Boolean) : [];
+  if (prod.imagen_url && !lista.includes(prod.imagen_url)) {
+    return [prod.imagen_url, ...lista];
+  }
+  return lista;
 }
 
 const GEOGRAFIA: Record<string, Record<string, string[]>> = {
@@ -209,8 +223,9 @@ export default function UrbanStreetPlatform() {
   const [tallasSeleccionadas, setTallasSeleccionadas] = useState<Record<string, string>>({});
   const [cantidadesSeleccionadas, setCantidadesSeleccionadas] = useState<Record<string, number>>({});
 
-  // Modal flotante con Zoom 2.2x
+  // Modal flotante con Zoom 2.2x y galería múltiple
   const [productoZoomModal, setProductoZoomModal] = useState<Producto | null>(null);
+  const [fotoZoomIdx, setFotoZoomIdx] = useState(0);
   const [zoomActivo, setZoomActivo] = useState(false);
   const [zoomCoords, setZoomCoords] = useState({ x: 50, y: 50 });
 
@@ -219,22 +234,36 @@ export default function UrbanStreetPlatform() {
   const [seleccionComboIds, setSeleccionComboIds] = useState<string[]>([]);
   const [carritoAbierto, setCarritoAbierto] = useState(false);
   const [carrito, setCarrito] = useState<ItemCarrito[]>([]);
+  const [carritoCargado, setCarritoCargado] = useState(false);
   const [cuponInput, setCuponInput] = useState("");
   const [notificacion, setNotificacion] = useState<string | null>(null);
 
   const [tablaTallasAbierta, setTablaTallasAbierta] = useState(false);
   const [privacidadAbierta, setPrivacidadAbierta] = useState(false);
   const [garantiasAbierta, setGarantiasAbierta] = useState(false);
-  const [trabajaAbierto, setTrabajaAbierta] = useState(false);
+  const [trabajaAbierto, setTrabajaAbierto] = useState(false);
   const [cvNombre, setCvNombre] = useState("");
   const [cvCiudad, setCvCiudad] = useState("");
   const [cvWhatsapp, setCvWhatsapp] = useState("");
   const [cvArchivo, setCvArchivo] = useState<File | null>(null);
   const [enviandoCv, setEnviandoCv] = useState(false);
 
+  // Modal Club VIP sincronizado con CRM Admin
+  const [clubVipAbierto, setClubVipAbierto] = useState(false);
+  const [vipNombre, setVipNombre] = useState("");
+  const [vipWhatsapp, setVipWhatsapp] = useState("");
+  const [vipEmail, setVipEmail] = useState("");
+  const [vipCiudad, setVipCiudad] = useState("Bogotá D.C.");
+  const [vipDireccion, setVipDireccion] = useState("");
+  const [vipTalla, setVipTalla] = useState("M");
+  const [vipNotas, setVipNotas] = useState("");
+  const [enviandoVip, setEnviandoVip] = useState(false);
+  const [buscandoVip, setBuscandoVip] = useState(false);
+
   const [checkoutAbierto, setCheckoutAbierto] = useState(false);
   const [clienteNombre, setClienteNombre] = useState("");
   const [clienteWhatsapp, setClienteWhatsapp] = useState("");
+  const [clienteCorreo, setClienteCorreo] = useState("");
   const [pais, setPais] = useState("Colombia");
   const [departamento, setDepartamento] = useState("Bogotá D.C.");
   const [ciudad, setCiudad] = useState("Bogotá D.C.");
@@ -277,6 +306,12 @@ export default function UrbanStreetPlatform() {
     setTimeout(() => setNotificacion(null), 5500);
   };
 
+  const abrirModalZoom = (prod: Producto) => {
+    setProductoZoomModal(prod);
+    setFotoZoomIdx(0);
+    setZoomActivo(false);
+  };
+
   // Cargar carrito guardado en navegador
   useEffect(() => {
     try {
@@ -287,28 +322,34 @@ export default function UrbanStreetPlatform() {
       }
     } catch {
       // ignorar si localStorage no está disponible
+    } finally {
+      setCarritoCargado(true);
     }
   }, []);
 
+  // Guardar carrito en navegador cada vez que cambie
   useEffect(() => {
+    if (!carritoCargado) return;
     try {
       localStorage.setItem("urban_street_carrito_v1", JSON.stringify(carrito));
     } catch {
-      // ignorar
+      // ignorar si localStorage no está disponible
     }
-  }, [carrito]);
+  }, [carrito, carritoCargado]);
 
   const sincronizarConRust = async (intento = 1) => {
-    if (intento === 1) {
-      setCargandoCatalogo(true);
-      setErrorConexion(null);
-    }
     try {
+      const ts = Date.now();
       const [resProd, resDesc, resCol] = await Promise.all([
-        fetch(`${API_URL}/api/productos`, { cache: "no-store" }),
-        fetch(`${API_URL}/api/regla-descuento`, { cache: "no-store" }),
-        fetch(`${API_URL}/api/coleccion`, { cache: "no-store" }),
+        fetch(`${API_URL}/api/productos?t=${ts}`, { cache: "no-store" }),
+        fetch(`${API_URL}/api/descuentos?t=${ts}`, { cache: "no-store" }).catch(
+          () => new Response(null, { status: 500 })
+        ),
+        fetch(`${API_URL}/api/nueva-coleccion?t=${ts}`, { cache: "no-store" }).catch(
+          () => new Response(null, { status: 500 })
+        ),
       ]);
+
       if (resProd.ok) {
         const lista: Producto[] = await resProd.json();
         setProductos(lista);
@@ -360,19 +401,42 @@ export default function UrbanStreetPlatform() {
 
   useEffect(() => {
     sincronizarConRust();
+
+    const alVolverPestana = () => {
+      if (document.visibilityState === "visible") {
+        sincronizarConRust();
+      }
+    };
+    const alEnfocarVentana = () => sincronizarConRust();
+
+    document.addEventListener("visibilitychange", alVolverPestana);
+    window.addEventListener("focus", alEnfocarVentana);
+
     const params = new URLSearchParams(window.location.search);
     const wompiTxId = params.get("id");
     if (wompiTxId) {
-      fetch(`${API_URL}/api/pagos/wompi/verificar/${wompiTxId}`)
+      mostrarAviso("⏳ Verificando estado de tu pago con Wompi...");
+      fetch(`${API_URL}/api/pagos/wompi/verificar/${wompiTxId}`, { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
         .then((fac: FacturaAutomatica | null) => {
           if (fac) {
             setFacturaFinal(fac);
             sincronizarConRust();
             window.history.replaceState({}, "", window.location.pathname);
+          } else {
+            mostrarAviso("⚠️ No pudimos validar el comprobante automáticamente. Contáctanos por WhatsApp.");
           }
+        })
+        .catch(() => {
+          mostrarAviso("⚠️ Error de red validando el pago con Wompi. Contáctanos por WhatsApp.");
         });
     }
+
+    return () => {
+      document.removeEventListener("visibilitychange", alVolverPestana);
+      window.removeEventListener("focus", alEnfocarVentana);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -422,6 +486,83 @@ export default function UrbanStreetPlatform() {
     }, 250);
     return () => clearTimeout(timer);
   }, [pais, departamento, ciudad, direccion, tipoEntrega]);
+
+  // Autocompletar datos de cliente VIP desde Rust / Supabase
+  const buscarClienteVipPorWhatsApp = async (whatsappInput: string, destino: "CHECKOUT" | "VIP") => {
+    const digitos = whatsappInput.replace(/\D/g, "");
+    if (digitos.length < 7) {
+      mostrarAviso("⚠️ Escribe un WhatsApp válido de al menos 7 dígitos.");
+      return;
+    }
+    setBuscandoVip(true);
+    try {
+      const res = await fetch(`${API_URL}/api/clientes/buscar/${encodeURIComponent(digitos)}?t=${Date.now()}`, {
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const cli = await res.json();
+        if (destino === "CHECKOUT") {
+          if (cli.nombre) setClienteNombre(cli.nombre);
+          if (cli.email) setClienteCorreo(cli.email);
+          if (cli.pais && GEOGRAFIA[cli.pais]) setPais(cli.pais);
+          if (cli.departamento) setDepartamento(cli.departamento);
+          if (cli.ciudad) setCiudad(cli.ciudad);
+          if (cli.direccion) setDireccion(cli.direccion);
+        } else {
+          if (cli.nombre) setVipNombre(cli.nombre);
+          if (cli.email) setVipEmail(cli.email);
+          if (cli.ciudad) setVipCiudad(cli.ciudad);
+          if (cli.direccion) setVipDireccion(cli.direccion);
+          if (cli.talla_preferida) setVipTalla(cli.talla_preferida);
+          if (cli.notas) setVipNotas(cli.notas);
+        }
+        mostrarAviso(`👑 ¡Qué más, ${cli.nombre}! Tus datos VIP fueron cargados.`);
+      } else {
+        mostrarAviso("ℹ️ Aún no estás en el Club VIP. Completa tus datos para quedar registrado.");
+      }
+    } catch {
+      mostrarAviso("⚠️ No se pudo verificar en este momento.");
+    } finally {
+      setBuscandoVip(false);
+    }
+  };
+
+  const registrarClienteClubVip = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vipNombre.trim() || !vipWhatsapp.trim()) return;
+    setEnviandoVip(true);
+    try {
+      const res = await fetch(`${API_URL}/api/clientes/registro`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          nombre: vipNombre.trim(),
+          whatsapp: vipWhatsapp.trim(),
+          email: vipEmail.trim(),
+          ciudad: vipCiudad.trim() || "Bogotá D.C.",
+          direccion: vipDireccion.trim(),
+          talla_preferida: vipTalla.trim().toUpperCase(),
+          notas: vipNotas.trim() || "Registrado desde Tienda Web Club VIP",
+          registrado_por: "Tienda Web VIP",
+        }),
+      });
+      if (res.ok) {
+        setClienteNombre(vipNombre.trim());
+        setClienteWhatsapp(vipWhatsapp.trim());
+        setClienteCorreo(vipEmail.trim());
+        if (vipCiudad.trim()) setCiudad(vipCiudad.trim());
+        if (vipDireccion.trim()) setDireccion(vipDireccion.trim());
+        mostrarAviso(`👑 ¡Bienvenido al Club VIP Urban Street, ${vipNombre.trim()}!`);
+        setClubVipAbierto(false);
+      } else {
+        mostrarAviso(`⚠️ ${await res.text()}`);
+      }
+    } catch {
+      mostrarAviso("⚠️ Error de red al registrar tu perfil VIP.");
+    } finally {
+      setEnviandoVip(false);
+    }
+  };
 
   const cambiarCantidadCatalogo = (producto: Producto, delta: number) => {
     const talla = tallasSeleccionadas[producto.id] || "";
@@ -484,28 +625,32 @@ export default function UrbanStreetPlatform() {
     const talla = tallasSeleccionadas[producto.id];
     if (!talla) return;
     const cant = cantidadesSeleccionadas[producto.id] || 1;
-    const res = await fetch(`${API_URL}/api/reservar`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ producto_id: producto.id, talla, cantidad: cant }),
-    });
-    if (res.ok) {
-      const reserva = await res.json();
-      setCarrito((prev) => [
-        ...prev,
-        {
-          producto,
-          talla,
-          cantidad: cant,
-          precioUnitario: producto.precio_descuento ?? producto.precio,
-          reservaId: reserva.reserva_id,
-        },
-      ]);
-      mostrarAviso(`⏳ ¡De una! ${cant} unid. talla ${talla} separadas por 10 min (${reserva.reserva_id}).`);
-      setCarritoAbierto(true);
-      sincronizarConRust();
-    } else {
-      mostrarAviso(`⚠️ ${await res.text()}`);
+    try {
+      const res = await fetch(`${API_URL}/api/reservar`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ producto_id: producto.id, talla, cantidad: cant }),
+      });
+      if (res.ok) {
+        const reserva = await res.json();
+        setCarrito((prev) => [
+          ...prev,
+          {
+            producto,
+            talla,
+            cantidad: cant,
+            precioUnitario: producto.precio_descuento ?? producto.precio,
+            reservaId: reserva.reserva_id,
+          },
+        ]);
+        mostrarAviso(`⏳ ¡De una! ${cant} unid. talla ${talla} separadas por 10 min (${reserva.reserva_id}).`);
+        setCarritoAbierto(true);
+        sincronizarConRust();
+      } else {
+        mostrarAviso(`⚠️ ${await res.text()}`);
+      }
+    } catch {
+      mostrarAviso("⚠️ No se pudo conectar con el servidor para separar la prenda.");
     }
   };
 
@@ -537,79 +682,90 @@ export default function UrbanStreetPlatform() {
   const procesarCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
     if (carrito.length === 0) return;
-    const res = await fetch(`${API_URL}/api/orden`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        items: carrito.map((i) => ({
-          producto_id: i.producto.id,
-          talla: i.talla,
-          cantidad: i.cantidad,
-        })),
-        cliente_nombre: clienteNombre,
-        cliente_whatsapp: clienteWhatsapp,
-        pais,
-        departamento,
-        ciudad,
-        direccion_envio: direccion,
-        tipo_entrega: tipoEntrega,
-        fecha_entrega_programada: fechaEntrega,
-        canal: "WEB",
-        metodo_pago: metodoPago,
-        es_combo_outfit: Boolean(aplicaPromoCarrito),
-        cupon_aplicado: cuponInput || null,
-      }),
-    });
-    if (res.ok) {
-      const factura: FacturaAutomatica = await res.json();
-      setCarrito([]);
-      setCheckoutAbierto(false);
-      setCarritoAbierto(false);
-      sincronizarConRust();
-      if (metodoPago === "CONTRAENTREGA") {
-        setFacturaFinal(factura);
-      } else if (metodoPago === "WOMPI") {
-        const resWompi = await fetch(`${API_URL}/api/pagos/wompi/iniciar`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ numero_factura: factura.numero_factura }),
-        });
-        if (resWompi.ok) {
-          const wompiData = await resWompi.json();
-          if (wompiData.modo_real && wompiData.checkout_url) {
-            window.location.href = wompiData.checkout_url;
-            return;
+    try {
+      const res = await fetch(`${API_URL}/api/orden`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: carrito.map((i) => ({
+            producto_id: i.producto.id,
+            talla: i.talla,
+            cantidad: i.cantidad,
+          })),
+          cliente_nombre: clienteNombre,
+          cliente_whatsapp: clienteWhatsapp,
+          cliente_correo: clienteCorreo,
+          pais,
+          departamento,
+          ciudad,
+          direccion_envio: direccion,
+          tipo_entrega: tipoEntrega,
+          fecha_entrega_programada: fechaEntrega,
+          canal: "WEB",
+          metodo_pago: metodoPago,
+          es_combo_outfit: Boolean(aplicaPromoCarrito),
+          cupon_aplicado: cuponInput || null,
+        }),
+      });
+      if (res.ok) {
+        const factura: FacturaAutomatica = await res.json();
+        setCarrito([]);
+        setCheckoutAbierto(false);
+        setCarritoAbierto(false);
+        sincronizarConRust();
+        if (metodoPago === "CONTRAENTREGA") {
+          setFacturaFinal(factura);
+        } else if (metodoPago === "WOMPI") {
+          const resWompi = await fetch(`${API_URL}/api/pagos/wompi/iniciar`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ numero_factura: factura.numero_factura }),
+          });
+          if (resWompi.ok) {
+            const wompiData = await resWompi.json();
+            if (wompiData.modo_real && wompiData.checkout_url) {
+              window.location.href = wompiData.checkout_url;
+              return;
+            }
           }
+          setPasarelaPendiente(factura);
+        } else {
+          setPasarelaPendiente(factura);
         }
-        setPasarelaPendiente(factura);
       } else {
-        setPasarelaPendiente(factura);
+        mostrarAviso(`⚠️ ${await res.text()}`);
       }
-    } else {
-      mostrarAviso(`⚠️ ${await res.text()}`);
+    } catch {
+      mostrarAviso("⚠️ Error de conexión con el servidor al procesar tu pedido.");
     }
   };
 
   const responderPasarelaLocal = async (estadoTransaccion: "APPROVED" | "DECLINED") => {
     if (!pasarelaPendiente) return;
-    const res = await fetch(`${API_URL}/api/webhook/pagos`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        numero_factura: pasarelaPendiente.numero_factura,
-        estado_transaccion: estadoTransaccion,
-      }),
-    });
-    if (res.ok) {
-      const actualizada: FacturaAutomatica = await res.json();
-      setPasarelaPendiente(null);
-      setFacturaFinal(actualizada);
-      sincronizarConRust();
-      if (estadoTransaccion === "APPROVED") {
-        mostrarAviso(`✅ ¡Pago recibido! Factura ${actualizada.numero_factura} confirmada.`);
+    try {
+      const res = await fetch(`${API_URL}/api/webhook/pagos`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          numero_factura: pasarelaPendiente.numero_factura,
+          estado_transaccion: estadoTransaccion,
+        }),
+      });
+      if (res.ok) {
+        const actualizada: FacturaAutomatica = await res.json();
+        setPasarelaPendiente(null);
+        setFacturaFinal(actualizada);
+        sincronizarConRust();
+        if (estadoTransaccion === "APPROVED") {
+          mostrarAviso(`✅ ¡Pago recibido! Factura ${actualizada.numero_factura} confirmada.`);
+        } else {
+          mostrarAviso(`❌ Pago rechazado. Las prendas volvieron al inventario.`);
+        }
       } else {
-        mostrarAviso(`❌ Pago rechazado. Las prendas volvieron al inventario.`);
+        mostrarAviso(`⚠️ ${await res.text()}`);
       }
+    } catch {
+      mostrarAviso("⚠️ Error de conexión al confirmar el estado del pago.");
     }
   };
 
@@ -632,7 +788,11 @@ export default function UrbanStreetPlatform() {
         setCvCiudad("");
         setCvWhatsapp("");
         setCvArchivo(null);
+      } else {
+        mostrarAviso(`⚠️ ${await res.text()}`);
       }
+    } catch {
+      mostrarAviso("⚠️ Error de conexión al subir tu hoja de vida.");
     } finally {
       setEnviandoCv(false);
     }
@@ -671,6 +831,14 @@ export default function UrbanStreetPlatform() {
             productos: Array.isArray(data.productos_recomendados) ? data.productos_recomendados : [],
             tallaCamisa: data.talla_camisa_sugerida || data.talla_sugerida || "M",
             tallaJean: data.talla_jean_sugerida || "32",
+          },
+        ]);
+      } else {
+        setHistorialChat((prev) => [
+          ...prev,
+          {
+            autor: "ia",
+            texto: "⚠️ No pude consultar el catálogo en este momento. Intenta de nuevo en unos segundos o escríbenos por WhatsApp.",
           },
         ]);
       }
@@ -744,9 +912,15 @@ export default function UrbanStreetPlatform() {
     const okCat = categoriaActiva === "Todas" || p.categoria === categoriaActiva;
     const okGen = generoFiltro === "Todos" || p.genero === generoFiltro;
     const okOferta = !soloOfertas || p.precio_descuento !== null;
-    const okBusq = p.nombre.toLowerCase().includes(busqueda.toLowerCase());
+    const q = busqueda.toLowerCase();
+    const okBusq =
+      p.nombre.toLowerCase().includes(q) ||
+      p.categoria.toLowerCase().includes(q) ||
+      (p.descripcion || "").toLowerCase().includes(q);
     return okCat && okGen && okOferta && okBusq;
   });
+
+  const galeriaZoomModal = productoZoomModal ? obtenerGaleriaProducto(productoZoomModal) : [];
 
   return (
     <div className="min-h-screen bg-[#09090B] text-white">
@@ -802,6 +976,13 @@ export default function UrbanStreetPlatform() {
               onChange={(e) => setBusqueda(e.target.value)}
               className="hidden md:block bg-zinc-900 border border-zinc-800 focus:border-purple-500 rounded-lg px-3 py-1.5 text-xs w-36"
             />
+            <button
+              type="button"
+              onClick={() => setClubVipAbierto(true)}
+              className="text-[11px] font-extrabold uppercase border border-purple-500/50 hover:bg-purple-600/20 text-purple-300 bg-zinc-900 px-2.5 sm:px-3 py-2 rounded-lg transition"
+            >
+              👑 VIP
+            </button>
             <a
               href="/admin"
               className="text-[11px] font-bold uppercase border border-zinc-700 hover:border-purple-500 bg-zinc-900 px-2.5 sm:px-3 py-2 rounded-lg transition"
@@ -908,6 +1089,7 @@ export default function UrbanStreetPlatform() {
                 {countdown.lanzada && coleccion.media_url ? (
                   coleccion.media_tipo === "video" ? (
                     <video
+                      key={coleccion.media_url}
                       src={resolverUrlMedia(coleccion.media_url)}
                       autoPlay
                       loop
@@ -917,6 +1099,7 @@ export default function UrbanStreetPlatform() {
                     />
                   ) : (
                     <img
+                      key={coleccion.media_url}
                       src={resolverUrlMedia(coleccion.media_url)}
                       alt={coleccion.titulo}
                       className="w-full h-auto max-h-[460px] object-contain"
@@ -1034,6 +1217,7 @@ export default function UrbanStreetPlatform() {
             const precioFinal = prod.precio_descuento ?? prod.precio;
             const cantidadActual = cantidadesSeleccionadas[prod.id] || 1;
             const esJean = esPrendaJean(prod.categoria, prod.nombre);
+            const galeria = obtenerGaleriaProducto(prod);
 
             return (
               <div
@@ -1042,10 +1226,7 @@ export default function UrbanStreetPlatform() {
               >
                 <div>
                   <div
-                    onClick={() => {
-                      setProductoZoomModal(prod);
-                      setZoomActivo(false);
-                    }}
+                    onClick={() => abrirModalZoom(prod)}
                     className="relative bg-zinc-950 flex items-center justify-center overflow-hidden cursor-zoom-in min-h-[250px] sm:min-h-[270px]"
                   >
                     <div className="absolute top-3 left-3 z-10 flex flex-col gap-1">
@@ -1069,6 +1250,12 @@ export default function UrbanStreetPlatform() {
                       </span>
                     </div>
 
+                    {galeria.length > 1 && (
+                      <span className="absolute bottom-3 left-3 z-10 bg-black/80 border border-zinc-700 text-zinc-200 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full">
+                        📸 {galeria.length} fotos
+                      </span>
+                    )}
+
                     <span className="absolute bottom-3 right-3 z-10 bg-black/80 border border-purple-500/50 text-purple-300 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-full">
                       🔍 Zoom
                     </span>
@@ -1079,9 +1266,9 @@ export default function UrbanStreetPlatform() {
                       </span>
                     )}
 
-                    {prod.imagen_url ? (
+                    {galeria[0] ? (
                       <img
-                        src={resolverUrlMedia(prod.imagen_url)}
+                        src={resolverUrlMedia(galeria[0])}
                         alt={prod.nombre}
                         className="w-full h-auto max-h-[440px] object-contain mx-auto group-hover:scale-[1.03] transition duration-300"
                       />
@@ -1098,14 +1285,16 @@ export default function UrbanStreetPlatform() {
                   <div className="p-4 sm:p-5 space-y-4">
                     <div>
                       <h3
-                        onClick={() => {
-                          setProductoZoomModal(prod);
-                          setZoomActivo(false);
-                        }}
+                        onClick={() => abrirModalZoom(prod)}
                         className="font-extrabold text-base sm:text-lg hover:text-purple-400 cursor-pointer transition"
                       >
                         {prod.nombre}
                       </h3>
+                      {prod.descripcion && (
+                        <p className="text-xs text-zinc-400 line-clamp-2 mt-1 leading-relaxed">
+                          {prod.descripcion}
+                        </p>
+                      )}
                       <div className="flex items-baseline gap-2.5 mt-1">
                         <span className="text-lg sm:text-xl font-black text-purple-400">
                           ${precioFinal.toLocaleString("es-CO")} COP
@@ -1216,28 +1405,28 @@ export default function UrbanStreetPlatform() {
         </div>
       </section>
 
-      {/* MODAL FLOTANTE CON ZOOM INTERACTIVO */}
+      {/* MODAL FLOTANTE CON ZOOM INTERACTIVO Y GALERÍA DE FOTOS */}
       {productoZoomModal && (
         <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
           <div className="bg-[#141418] border border-purple-500/60 rounded-2xl max-w-4xl w-full overflow-hidden grid grid-cols-1 md:grid-cols-12 shadow-2xl max-h-[92vh] overflow-y-auto">
-            <div className="md:col-span-7 relative bg-zinc-950 flex items-center justify-center min-h-[300px] md:min-h-[500px] overflow-hidden select-none">
+            <div className="md:col-span-7 relative bg-zinc-950 flex flex-col justify-between min-h-[300px] md:min-h-[500px] overflow-hidden select-none">
               <div
                 onMouseMove={manejarMovimientoZoom}
                 onMouseEnter={() => setZoomActivo(true)}
                 onMouseLeave={() => setZoomActivo(false)}
                 onClick={() => setZoomActivo(!zoomActivo)}
-                className="w-full h-full flex items-center justify-center cursor-zoom-in overflow-hidden p-2"
+                className="relative flex-1 w-full flex items-center justify-center cursor-zoom-in overflow-hidden p-2"
               >
-                {productoZoomModal.imagen_url ? (
+                {galeriaZoomModal[fotoZoomIdx] ? (
                   <img
-                    src={resolverUrlMedia(productoZoomModal.imagen_url)}
+                    src={resolverUrlMedia(galeriaZoomModal[fotoZoomIdx])}
                     alt={productoZoomModal.nombre}
                     style={
                       zoomActivo
                         ? { transform: "scale(2.2)", transformOrigin: `${zoomCoords.x}% ${zoomCoords.y}%` }
                         : { transform: "scale(1)" }
                     }
-                    className="w-full h-auto max-h-[460px] object-contain transition-transform duration-150 ease-out"
+                    className="w-full h-auto max-h-[430px] object-contain transition-transform duration-150 ease-out"
                   />
                 ) : (
                   <div className="text-center p-10">
@@ -1249,14 +1438,42 @@ export default function UrbanStreetPlatform() {
                     </p>
                   </div>
                 )}
+
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setZoomActivo(!zoomActivo);
+                  }}
+                  className="absolute bottom-3 left-3 bg-black/80 border border-purple-500/60 text-purple-300 text-xs font-extrabold px-3.5 py-1.5 rounded-full"
+                >
+                  {zoomActivo ? "🔍 Alejar (1x)" : "🔎 Activar Zoom (2.2x)"}
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setZoomActivo(!zoomActivo)}
-                className="absolute bottom-4 left-4 bg-black/80 border border-purple-500/60 text-purple-300 text-xs font-extrabold px-3.5 py-1.5 rounded-full"
-              >
-                {zoomActivo ? "🔍 Alejar (1x)" : "🔎 Activar Zoom (2.2x)"}
-              </button>
+
+              {galeriaZoomModal.length > 1 && (
+                <div className="flex gap-2 overflow-x-auto p-3 border-t border-zinc-800 bg-zinc-900/70">
+                  {galeriaZoomModal.map((fotoUrl, idx) => (
+                    <button
+                      key={`${fotoUrl}-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setFotoZoomIdx(idx);
+                        setZoomActivo(false);
+                      }}
+                      className={`w-16 h-16 rounded-xl border p-1 bg-zinc-950 shrink-0 transition ${
+                        fotoZoomIdx === idx ? "border-purple-500 ring-2 ring-purple-500/40" : "border-zinc-800 opacity-75 hover:opacity-100"
+                      }`}
+                    >
+                      <img
+                        src={resolverUrlMedia(fotoUrl)}
+                        alt={`Vista ${idx + 1}`}
+                        className="w-full h-full object-contain"
+                      />
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="md:col-span-5 p-5 sm:p-6 flex flex-col justify-between space-y-5">
@@ -1293,6 +1510,12 @@ export default function UrbanStreetPlatform() {
                     </span>
                   )}
                 </div>
+
+                {productoZoomModal.descripcion && (
+                  <p className="text-xs text-zinc-200 bg-zinc-950 border border-zinc-800 rounded-xl p-3 leading-relaxed">
+                    {productoZoomModal.descripcion}
+                  </p>
+                )}
 
                 <p className="text-xs text-zinc-400 leading-relaxed">
                   Mueve el cursor o toca la fotografía para inspeccionar costuras, tela y detalles con zoom de alta precisión.
@@ -1341,7 +1564,7 @@ export default function UrbanStreetPlatform() {
                 </div>
 
                 {/* Cantidad en modal */}
-                {(productoZoomModal.tallas_stock[tallasSeleccionadas[productoZoomModal.id]] ?? 0) > 0 && (
+                {(productoZoomModal.tallas_stock[tallasSeleccionadas[productoZoomModal.id] || ""] ?? 0) > 0 && (
                   <div className="flex items-center justify-between bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2">
                     <span className="text-xs font-bold text-zinc-300">Unidades:</span>
                     <div className="flex items-center gap-2">
@@ -1369,7 +1592,7 @@ export default function UrbanStreetPlatform() {
 
               <div className="space-y-2.5 pt-4 border-t border-zinc-800">
                 <button
-                  disabled={(productoZoomModal.tallas_stock[tallasSeleccionadas[productoZoomModal.id]] ?? 0) === 0}
+                  disabled={(productoZoomModal.tallas_stock[tallasSeleccionadas[productoZoomModal.id] || ""] ?? 0) === 0}
                   onClick={() => {
                     agregarAlCarrito(productoZoomModal);
                     setProductoZoomModal(null);
@@ -1381,7 +1604,7 @@ export default function UrbanStreetPlatform() {
                 <a
                   href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
                     `¡Qué más Urban Street! 👑 Quiero pedir *${productoZoomModal.nombre}* en talla *${
-                      tallasSeleccionadas[productoZoomModal.id]
+                      tallasSeleccionadas[productoZoomModal.id] || ""
                     }* (Cantidad: ${cantidadesSeleccionadas[productoZoomModal.id] || 1}).`
                   )}`}
                   target="_blank"
@@ -1709,7 +1932,7 @@ export default function UrbanStreetPlatform() {
         </div>
       )}
 
-      {/* CHECKOUT CON WOMPI */}
+      {/* CHECKOUT CON WOMPI + AUTOCOMPLETADO VIP */}
       {checkoutAbierto && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
           <form
@@ -1721,16 +1944,21 @@ export default function UrbanStreetPlatform() {
                 <h3 className="font-black uppercase text-base sm:text-lg">Despacho y Pago Seguro</h3>
                 <p className="text-[11px] text-purple-400 font-bold">📍 Despacho directo desde Bogotá D.C.</p>
               </div>
-              <button type="button" onClick={() => setCheckoutAbierto(false)}>✕</button>
+              <div className="flex items-center gap-2">
+                {clienteWhatsapp.replace(/\D/g, "").length >= 7 && (
+                  <button
+                    type="button"
+                    disabled={buscandoVip}
+                    onClick={() => buscarClienteVipPorWhatsApp(clienteWhatsapp, "CHECKOUT")}
+                    className="bg-emerald-600/20 border border-emerald-500/50 text-emerald-300 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-lg"
+                  >
+                    {buscandoVip ? "..." : "👑 Autocompletar VIP"}
+                  </button>
+                )}
+                <button type="button" onClick={() => setCheckoutAbierto(false)}>✕</button>
+              </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <input
-                required
-                placeholder="Tu nombre completo"
-                value={clienteNombre}
-                onChange={(e) => setClienteNombre(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm"
-              />
               <input
                 required
                 placeholder="WhatsApp (Ej: 3113489347)"
@@ -1738,16 +1966,30 @@ export default function UrbanStreetPlatform() {
                 onChange={(e) => setClienteWhatsapp(e.target.value)}
                 className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm"
               />
+              <input
+                required
+                placeholder="Tu nombre completo"
+                value={clienteNombre}
+                onChange={(e) => setClienteNombre(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-sm"
+              />
             </div>
+            <input
+              type="email"
+              placeholder="Correo electrónico para recibo (opcional)"
+              value={clienteCorreo}
+              onChange={(e) => setClienteCorreo(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
+            />
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <select
                 value={pais}
                 onChange={(e) => {
                   const np = e.target.value;
                   setPais(np);
-                  const pd = Object.keys(GEOGRAFIA[np])[0];
+                  const pd = Object.keys(GEOGRAFIA[np] || {})[0] || "";
                   setDepartamento(pd);
-                  setCiudad(GEOGRAFIA[np][pd][0]);
+                  setCiudad(GEOGRAFIA[np]?.[pd]?.[0] || "");
                 }}
                 className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs"
               >
@@ -1760,7 +2002,7 @@ export default function UrbanStreetPlatform() {
                 onChange={(e) => {
                   const nd = e.target.value;
                   setDepartamento(nd);
-                  setCiudad(GEOGRAFIA[pais][nd][0]);
+                  setCiudad(GEOGRAFIA[pais]?.[nd]?.[0] || "");
                 }}
                 className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs"
               >
@@ -1841,6 +2083,93 @@ export default function UrbanStreetPlatform() {
               className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-4 rounded-xl text-xs"
             >
               {metodoPago === "CONTRAENTREGA" ? "Confirmar Pedido Contraentrega →" : "Ir a Pagar con Wompi →"}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL CLUB VIP URBAN STREET (SINCRONIZADO CON CRM ADMIN) */}
+      {clubVipAbierto && (
+        <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={registrarClienteClubVip}
+            className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-md w-full p-6 space-y-3.5 text-xs"
+          >
+            <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
+              <div>
+                <h3 className="font-black uppercase text-base text-purple-400">👑 Club VIP Urban Street</h3>
+                <p className="text-[11px] text-zinc-400">
+                  Regístrate o verifica tu WhatsApp para autocompletar pedidos y acumular estatus VIP
+                </p>
+              </div>
+              <button type="button" onClick={() => setClubVipAbierto(false)}>✕</button>
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                required
+                placeholder="WhatsApp (Ej: 3113489347) *"
+                value={vipWhatsapp}
+                onChange={(e) => setVipWhatsapp(e.target.value)}
+                className="flex-1 bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+              />
+              <button
+                type="button"
+                disabled={buscandoVip}
+                onClick={() => buscarClienteVipPorWhatsApp(vipWhatsapp, "VIP")}
+                className="bg-zinc-800 hover:bg-purple-600 px-3 rounded-lg font-extrabold uppercase"
+              >
+                {buscandoVip ? "..." : "Verificar"}
+              </button>
+            </div>
+
+            <input
+              required
+              placeholder="Nombre completo *"
+              value={vipNombre}
+              onChange={(e) => setVipNombre(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
+            <input
+              type="email"
+              placeholder="Correo electrónico (opcional)"
+              value={vipEmail}
+              onChange={(e) => setVipEmail(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                placeholder="Ciudad (Ej: Bogotá D.C.)"
+                value={vipCiudad}
+                onChange={(e) => setVipCiudad(e.target.value)}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+              />
+              <input
+                placeholder="Talla habitual (Ej: L / 32)"
+                value={vipTalla}
+                onChange={(e) => setVipTalla(e.target.value.toUpperCase())}
+                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <input
+              placeholder="Dirección habitual de entrega"
+              value={vipDireccion}
+              onChange={(e) => setVipDireccion(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
+            <input
+              placeholder="Prendas o colores favoritos"
+              value={vipNotas}
+              onChange={(e) => setVipNotas(e.target.value)}
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-sm"
+            />
+
+            <button
+              disabled={enviandoVip}
+              type="submit"
+              className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-3 rounded-xl text-xs"
+            >
+              {enviandoVip ? "Guardando perfil..." : "👑 Guardar Perfil Club VIP"}
             </button>
           </form>
         </div>
@@ -2173,6 +2502,7 @@ export default function UrbanStreetPlatform() {
                         const seleccionado = outfitChatSeleccionado.some((x) => x.producto.id === prod.id);
                         const precio = prod.precio_descuento ?? prod.precio;
                         const esJean = esPrendaJean(prod.categoria, prod.nombre);
+                        const imgChat = obtenerGaleriaProducto(prod)[0];
 
                         return (
                           <div
@@ -2185,9 +2515,9 @@ export default function UrbanStreetPlatform() {
                           >
                             <div>
                               <div className="bg-zinc-900 rounded-lg h-24 flex items-center justify-center overflow-hidden mb-1.5">
-                                {prod.imagen_url ? (
+                                {imgChat ? (
                                   <img
-                                    src={resolverUrlMedia(prod.imagen_url)}
+                                    src={resolverUrlMedia(imgChat)}
                                     alt={prod.nombre}
                                     className="w-full h-full object-contain"
                                   />
@@ -2404,6 +2734,9 @@ export default function UrbanStreetPlatform() {
               </p>
             </div>
             <div className="flex flex-wrap justify-center gap-4 sm:gap-5 font-bold">
+              <button onClick={() => setClubVipAbierto(true)} className="text-purple-400 hover:text-purple-300">
+                👑 Club VIP
+              </button>
               <a href={TIKTOK_URL} target="_blank" rel="noreferrer" className="hover:text-purple-400">
                 🎵 TikTok Oficial
               </a>

@@ -9,6 +9,7 @@ use chrono::{Duration, Local, NaiveDate};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env,
@@ -22,12 +23,14 @@ use tower_http::{
 };
 
 // ============================================================================
-// MODELOS DE DATOS URBAN STREET (v5.3 - Multi-Admin + IA Outfit Gilder)
+// MODELOS DE DATOS URBAN STREET (v5.5 - Galería Múltiple + CRM Sincronizado)
 // ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Producto {
     pub id: String,
     pub nombre: String,
+    #[serde(default)]
+    pub descripcion: String,
     pub categoria: String,
     pub genero: String,
     pub precio: u64,
@@ -37,7 +40,10 @@ pub struct Producto {
     #[serde(default)]
     pub ultimas_unidades: bool,
     pub tallas_stock: HashMap<String, u32>,
+    #[serde(default)]
     pub imagen_url: String,
+    #[serde(default)]
+    pub imagenes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +78,48 @@ pub struct UsuarioStaff {
     pub nombre: String,
     pub rol: String, // "ADMIN" | "VENDEDOR"
     pub token_acceso: String,
+}
+
+fn default_pais() -> String {
+    "Colombia".to_string()
+}
+fn default_depto() -> String {
+    "Bogotá D.C.".to_string()
+}
+fn default_ciudad() -> String {
+    "Bogotá D.C.".to_string()
+}
+fn default_origen() -> String {
+    "Tienda Web".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cliente {
+    pub id: String,
+    #[serde(default)]
+    pub fecha_registro: String,
+    pub nombre: String,
+    #[serde(default)]
+    pub documento: String,
+    pub whatsapp: String,
+    #[serde(default, alias = "correo")]
+    pub email: String,
+    #[serde(default = "default_pais")]
+    pub pais: String,
+    #[serde(default = "default_depto")]
+    pub departamento: String,
+    #[serde(default = "default_ciudad")]
+    pub ciudad: String,
+    #[serde(default)]
+    pub direccion: String,
+    #[serde(default)]
+    pub genero_preferido: String,
+    #[serde(default, alias = "talla_camisa")]
+    pub talla_preferida: String,
+    #[serde(default)]
+    pub notas: String,
+    #[serde(default = "default_origen", alias = "origen")]
+    pub registrado_por: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,12 +192,14 @@ pub struct AppState {
     pub coleccion: RwLock<NuevaColeccionConfig>,
     pub regla_descuento: RwLock<ReglaDescuento>,
     pub staff: RwLock<Vec<UsuarioStaff>>,
+    pub clientes: RwLock<Vec<Cliente>>,
     pub facturas: RwLock<Vec<FacturaAutomatica>>,
     pub postulaciones: RwLock<Vec<PostulacionEmpleo>>,
     pub reservas: RwLock<Vec<ReservaTemporal>>,
     pub http: Client,
     pub supabase_url: String,
     pub supabase_key: String,
+    pub supabase_bucket: String,
     pub public_base_url: String,
 }
 
@@ -167,7 +217,7 @@ impl AppState {
             return;
         }
 
-        // 1. Cargar Productos
+        // 1. Productos
         let url_prod = format!("{}/rest/v1/productos?select=*", self.supabase_url);
         if let Ok(resp) = self
             .http
@@ -177,8 +227,15 @@ impl AppState {
             .send()
             .await
         {
-            if let Ok(lista) = resp.json::<Vec<Producto>>().await {
+            if let Ok(mut lista) = resp.json::<Vec<Producto>>().await {
                 if !lista.is_empty() {
+                    for p in &mut lista {
+                        if p.imagenes.is_empty() && !p.imagen_url.is_empty() {
+                            p.imagenes.push(p.imagen_url.clone());
+                        } else if !p.imagenes.is_empty() && p.imagen_url.is_empty() {
+                            p.imagen_url = p.imagenes[0].clone();
+                        }
+                    }
                     *self.productos.write().unwrap() = lista;
                 } else {
                     let iniciales = self.productos.read().unwrap().clone();
@@ -189,7 +246,7 @@ impl AppState {
             }
         }
 
-        // 2. Cargar Facturas Históricas desde el Día 1
+        // 2. Facturas
         let url_fac = format!(
             "{}/rest/v1/facturas?select=*&order=consecutivo.asc",
             self.supabase_url
@@ -207,7 +264,7 @@ impl AppState {
             }
         }
 
-        // 3. Cargar Staff (Administradores y Vendedores)
+        // 3. Staff
         let url_staff = format!("{}/rest/v1/staff?select=*", self.supabase_url);
         if let Ok(resp) = self
             .http
@@ -229,7 +286,82 @@ impl AppState {
             }
         }
 
-        println!("✅ Datos sincronizados permanentemente con Supabase.");
+        // 4. Clientes
+        let url_cli = format!(
+            "{}/rest/v1/clientes?select=*&order=fecha_registro.desc",
+            self.supabase_url
+        );
+        if let Ok(resp) = self
+            .http
+            .get(&url_cli)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .send()
+            .await
+        {
+            if let Ok(lista) = resp.json::<Vec<Cliente>>().await {
+                *self.clientes.write().unwrap() = lista;
+            }
+        }
+
+        // 5. Postulaciones (CVs)
+        let url_post = format!("{}/rest/v1/postulaciones?select=*", self.supabase_url);
+        if let Ok(resp) = self
+            .http
+            .get(&url_post)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .send()
+            .await
+        {
+            if let Ok(lista) = resp.json::<Vec<PostulacionEmpleo>>().await {
+                *self.postulaciones.write().unwrap() = lista;
+            }
+        }
+
+        // 6. Configuración Global (Colección y Regla de Descuento)
+        let url_cfg = format!("{}/rest/v1/app_config?select=*", self.supabase_url);
+        if let Ok(resp) = self
+            .http
+            .get(&url_cfg)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .send()
+            .await
+        {
+            if let Ok(filas) = resp.json::<Vec<serde_json::Value>>().await {
+                let mut tiene_col = false;
+                let mut tiene_desc = false;
+                for fila in filas {
+                    let clave = fila["clave"].as_str().unwrap_or("");
+                    if clave == "coleccion" {
+                        if let Ok(c) =
+                            serde_json::from_value::<NuevaColeccionConfig>(fila["valor"].clone())
+                        {
+                            *self.coleccion.write().unwrap() = c;
+                            tiene_col = true;
+                        }
+                    } else if clave == "regla_descuento" {
+                        if let Ok(r) =
+                            serde_json::from_value::<ReglaDescuento>(fila["valor"].clone())
+                        {
+                            *self.regla_descuento.write().unwrap() = r;
+                            tiene_desc = true;
+                        }
+                    }
+                }
+                if !tiene_col {
+                    let c = self.coleccion.read().unwrap().clone();
+                    self.guardar_config_supabase("coleccion", &c).await;
+                }
+                if !tiene_desc {
+                    let r = self.regla_descuento.read().unwrap().clone();
+                    self.guardar_config_supabase("regla_descuento", &r).await;
+                }
+            }
+        }
+
+        println!("✅ Catálogo, Facturas, Staff y CRM Clientes sincronizados con Supabase.");
     }
 
     async fn guardar_producto_supabase(&self, p: &Producto) {
@@ -248,6 +380,20 @@ impl AppState {
             .await;
     }
 
+    async fn eliminar_producto_supabase(&self, id: &str) {
+        if !self.supabase_habilitado() {
+            return;
+        }
+        let url = format!("{}/rest/v1/productos?id=eq.{}", self.supabase_url, id);
+        let _ = self
+            .http
+            .delete(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .send()
+            .await;
+    }
+
     async fn guardar_factura_supabase(&self, f: &FacturaAutomatica) {
         if !self.supabase_habilitado() {
             return;
@@ -260,6 +406,36 @@ impl AppState {
             .header("Authorization", format!("Bearer {}", self.supabase_key))
             .header("Prefer", "resolution=merge-duplicates")
             .json(f)
+            .send()
+            .await;
+    }
+
+    async fn guardar_cliente_supabase(&self, c: &Cliente) {
+        if !self.supabase_habilitado() {
+            return;
+        }
+        let url = format!("{}/rest/v1/clientes", self.supabase_url);
+        let _ = self
+            .http
+            .post(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Prefer", "resolution=merge-duplicates")
+            .json(c)
+            .send()
+            .await;
+    }
+
+    async fn eliminar_cliente_supabase(&self, id: &str) {
+        if !self.supabase_habilitado() {
+            return;
+        }
+        let url = format!("{}/rest/v1/clientes?id=eq.{}", self.supabase_url, id);
+        let _ = self
+            .http
+            .delete(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
             .send()
             .await;
     }
@@ -294,6 +470,39 @@ impl AppState {
             .await;
     }
 
+    async fn guardar_postulacion_supabase(&self, post: &PostulacionEmpleo) {
+        if !self.supabase_habilitado() {
+            return;
+        }
+        let url = format!("{}/rest/v1/postulaciones", self.supabase_url);
+        let _ = self
+            .http
+            .post(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Prefer", "resolution=merge-duplicates")
+            .json(post)
+            .send()
+            .await;
+    }
+
+    async fn guardar_config_supabase<T: Serialize>(&self, clave: &str, valor: &T) {
+        if !self.supabase_habilitado() {
+            return;
+        }
+        let url = format!("{}/rest/v1/app_config", self.supabase_url);
+        let payload = json!({ "clave": clave, "valor": valor });
+        let _ = self
+            .http
+            .post(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Prefer", "resolution=merge-duplicates")
+            .json(&payload)
+            .send()
+            .await;
+    }
+
     async fn subir_archivo_storage(
         &self,
         carpeta: &str,
@@ -315,8 +524,8 @@ impl AppState {
 
         if self.supabase_habilitado() {
             let upload_url = format!(
-                "{}/storage/v1/object/urban-street-media/{}",
-                self.supabase_url, ruta_relativa
+                "{}/storage/v1/object/{}/{}",
+                self.supabase_url, self.supabase_bucket, ruta_relativa
             );
             if let Ok(resp) = self
                 .http
@@ -331,8 +540,8 @@ impl AppState {
             {
                 if resp.status().is_success() {
                     return format!(
-                        "{}/storage/v1/object/public/urban-street-media/{}",
-                        self.supabase_url, ruta_relativa
+                        "{}/storage/v1/object/public/{}/{}",
+                        self.supabase_url, self.supabase_bucket, ruta_relativa
                     );
                 }
             }
@@ -349,8 +558,42 @@ impl AppState {
 // DTOs Y PETICIONES
 // ============================================================================
 #[derive(Deserialize)]
+struct CrearClienteReq {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(alias = "nombre_completo")]
+    nombre: String,
+    #[serde(default, alias = "cedula")]
+    documento: String,
+    #[serde(alias = "telefono", alias = "cliente_whatsapp")]
+    whatsapp: String,
+    #[serde(default, alias = "correo")]
+    email: String,
+    #[serde(default = "default_pais")]
+    pais: String,
+    #[serde(default = "default_depto")]
+    departamento: String,
+    #[serde(default = "default_ciudad")]
+    ciudad: String,
+    #[serde(default, alias = "direccion_envio")]
+    direccion: String,
+    #[serde(default)]
+    genero_preferido: String,
+    #[serde(default, alias = "talla_camisa")]
+    talla_preferida: String,
+    #[serde(default)]
+    notas: String,
+    #[serde(default = "default_origen", alias = "origen")]
+    registrado_por: String,
+    #[serde(default)]
+    fecha_registro: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CrearProductoReq {
     nombre: String,
+    #[serde(default)]
+    descripcion: String,
     categoria: String,
     genero: String,
     precio: u64,
@@ -359,16 +602,25 @@ struct CrearProductoReq {
     #[serde(default)]
     ultimas_unidades: bool,
     tallas_stock: HashMap<String, u32>,
+    #[serde(default)]
     imagen_url: String,
+    #[serde(default)]
+    imagenes: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct ActualizarProductoReq {
+    nombre: Option<String>,
+    descripcion: Option<String>,
+    categoria: Option<String>,
+    genero: Option<String>,
     activo: Option<bool>,
     ultimas_unidades: Option<bool>,
     tallas_stock: Option<HashMap<String, u32>>,
     precio: Option<u64>,
     precio_descuento: Option<Option<u64>>,
+    imagen_url: Option<String>,
+    imagenes: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -408,6 +660,10 @@ struct CrearOrdenReq {
     items: Vec<ItemOrdenReq>,
     cliente_nombre: String,
     cliente_whatsapp: String,
+    #[serde(default)]
+    cliente_documento: String,
+    #[serde(default, alias = "cliente_email")]
+    cliente_correo: String,
     pais: String,
     departamento: String,
     ciudad: String,
@@ -459,9 +715,9 @@ struct BotIAReq {
     mensaje: String,
     estatura_cm: Option<u32>,
     #[serde(default)]
-    contextura: Option<String>, // "delgado" | "atletico" | "robusto"
+    contextura: Option<String>,
     #[serde(default)]
-    genero: Option<String>, // "Hombre" | "Mujer" | "Unisex"
+    genero: Option<String>,
     #[serde(default)]
     color_preferido: Option<String>,
 }
@@ -515,8 +771,91 @@ struct ReporteVendedorPersonal {
 }
 
 // ============================================================================
-// UTILIDADES DE SEGURIDAD Y CÁLCULOS
+// UTILIDADES DE SEGURIDAD, CLIENTES, WOMPI Y CÁLCULOS
 // ============================================================================
+fn normalizar_digitos(s: &str) -> String {
+    let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() > 10 {
+        d[d.len() - 10..].to_string()
+    } else {
+        d
+    }
+}
+
+fn upsert_cliente_en_memoria(state: &AppState, req: CrearClienteReq) -> Cliente {
+    let mut clientes = state.clientes.write().unwrap();
+    let tel_norm = normalizar_digitos(&req.whatsapp);
+    let doc_norm = req.documento.trim().to_string();
+
+    if let Some(existente) = clientes.iter_mut().find(|c| {
+        (!tel_norm.is_empty() && normalizar_digitos(&c.whatsapp) == tel_norm)
+            || (!doc_norm.is_empty() && c.documento.trim() == doc_norm)
+    }) {
+        if !req.nombre.trim().is_empty() {
+            existente.nombre = req.nombre.trim().to_string();
+        }
+        if !doc_norm.is_empty() {
+            existente.documento = doc_norm;
+        }
+        if !req.whatsapp.trim().is_empty() {
+            existente.whatsapp = req.whatsapp.trim().to_string();
+        }
+        if !req.email.trim().is_empty() {
+            existente.email = req.email.trim().to_string();
+        }
+        if !req.pais.trim().is_empty() {
+            existente.pais = req.pais.trim().to_string();
+        }
+        if !req.departamento.trim().is_empty() {
+            existente.departamento = req.departamento.trim().to_string();
+        }
+        if !req.ciudad.trim().is_empty() {
+            existente.ciudad = req.ciudad.trim().to_string();
+        }
+        if !req.direccion.trim().is_empty() {
+            existente.direccion = req.direccion.trim().to_string();
+        }
+        if !req.genero_preferido.trim().is_empty() {
+            existente.genero_preferido = req.genero_preferido.trim().to_string();
+        }
+        if !req.talla_preferida.trim().is_empty() {
+            existente.talla_preferida = req.talla_preferida.trim().to_uppercase();
+        }
+        if !req.notas.trim().is_empty() {
+            existente.notas = req.notas.trim().to_string();
+        }
+        return existente.clone();
+    }
+
+    let id_final = req
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("CLI-{:05}", Local::now().timestamp_millis() % 100000));
+    let fecha_final = req
+        .fecha_registro
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Local::now().format("%Y-%m-%d").to_string());
+
+    let nuevo = Cliente {
+        id: id_final,
+        fecha_registro: fecha_final,
+        nombre: req.nombre.trim().to_string(),
+        documento: doc_norm,
+        whatsapp: req.whatsapp.trim().to_string(),
+        email: req.email.trim().to_string(),
+        pais: req.pais.trim().to_string(),
+        departamento: req.departamento.trim().to_string(),
+        ciudad: req.ciudad.trim().to_string(),
+        direccion: req.direccion.trim().to_string(),
+        genero_preferido: req.genero_preferido.trim().to_string(),
+        talla_preferida: req.talla_preferida.trim().to_uppercase(),
+        notas: req.notas.trim().to_string(),
+        registrado_por: req.registrado_por.trim().to_string(),
+    };
+    clientes.insert(0, nuevo.clone());
+    nuevo
+}
+
 fn validar_staff(
     state: &AppState,
     headers: &HeaderMap,
@@ -535,6 +874,14 @@ fn validar_staff(
         return Ok(u.clone());
     }
     Err(StatusCode::UNAUTHORIZED)
+}
+
+fn calcular_firma_wompi(referencia: &str, monto_centavos: u64, integrity_secret: &str) -> String {
+    let cadena = format!("{}{}COP{}", referencia, monto_centavos, integrity_secret);
+    let mut hasher = Sha256::new();
+    hasher.update(cadena.as_bytes());
+    let resultado = hasher.finalize();
+    resultado.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 fn calcular_tarifa_envio(
@@ -605,8 +952,20 @@ fn limpiar_reservas_vencidas(state: &AppState) {
 }
 
 // ============================================================================
-// HANDLERS PÚBLICOS (TIENDA, COTIZADOR, RESERVAS, BOT IA GILDER, WOMPI)
+// HANDLERS PÚBLICOS
 // ============================================================================
+async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let total_clientes = state.clientes.read().unwrap().len();
+    let total_productos = state.productos.read().unwrap().len();
+    Json(json!({
+        "status": "ok",
+        "servicio": "Urban Street Backend Rust",
+        "supabase_conectado": state.supabase_habilitado(),
+        "total_productos": total_productos,
+        "total_clientes": total_clientes
+    }))
+}
+
 async fn listar_productos_publico(State(state): State<Arc<AppState>>) -> Json<Vec<Producto>> {
     limpiar_reservas_vencidas(&state);
     let prods = state.productos.read().unwrap();
@@ -620,6 +979,43 @@ async fn obtener_coleccion(State(state): State<Arc<AppState>>) -> Json<NuevaCole
 
 async fn obtener_regla_descuento(State(state): State<Arc<AppState>>) -> Json<ReglaDescuento> {
     Json(state.regla_descuento.read().unwrap().clone())
+}
+
+async fn registrar_cliente_publico(
+    State(state): State<Arc<AppState>>,
+    Json(mut req): Json<CrearClienteReq>,
+) -> impl IntoResponse {
+    if req.nombre.trim().is_empty() || req.whatsapp.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Nombre completo y WhatsApp son obligatorios.",
+        )
+            .into_response();
+    }
+    if req.registrado_por.trim().is_empty() {
+        req.registrado_por = "Tienda Web".to_string();
+    }
+    let cliente = upsert_cliente_en_memoria(&state, req);
+    state.guardar_cliente_supabase(&cliente).await;
+    (StatusCode::OK, Json(cliente)).into_response()
+}
+
+async fn buscar_cliente_publico(
+    State(state): State<Arc<AppState>>,
+    Path(whatsapp): Path<String>,
+) -> impl IntoResponse {
+    let buscado = normalizar_digitos(&whatsapp);
+    if buscado.is_empty() {
+        return (StatusCode::BAD_REQUEST, "WhatsApp inválido").into_response();
+    }
+    let clientes = state.clientes.read().unwrap();
+    if let Some(c) = clientes
+        .iter()
+        .find(|c| normalizar_digitos(&c.whatsapp) == buscado)
+    {
+        return (StatusCode::OK, Json(c.clone())).into_response();
+    }
+    (StatusCode::NOT_FOUND, "Cliente no registrado").into_response()
 }
 
 async fn cotizar_envio(Json(req): Json<CotizarEnvioReq>) -> Json<CotizarEnvioResp> {
@@ -731,6 +1127,38 @@ async fn crear_orden(
         state.guardar_producto_supabase(&p).await;
     }
 
+    // Sincronizar automáticamente el cliente en Supabase CRM
+    if !req.cliente_nombre.trim().is_empty() && !req.cliente_whatsapp.trim().is_empty() {
+        let talla_habitual = items_factura
+            .first()
+            .map(|i| i.talla.clone())
+            .unwrap_or_default();
+        let cli_auto = upsert_cliente_en_memoria(
+            &state,
+            CrearClienteReq {
+                id: None,
+                nombre: req.cliente_nombre.clone(),
+                documento: req.cliente_documento.clone(),
+                whatsapp: req.cliente_whatsapp.clone(),
+                email: req.cliente_correo.clone(),
+                pais: req.pais.clone(),
+                departamento: req.departamento.clone(),
+                ciudad: req.ciudad.clone(),
+                direccion: req.direccion_envio.clone(),
+                genero_preferido: String::new(),
+                talla_preferida: talla_habitual,
+                notas: String::new(),
+                registrado_por: if req.canal == "WEB" {
+                    "Checkout Web".to_string()
+                } else {
+                    vendedor_nombre.clone()
+                },
+                fecha_registro: None,
+            },
+        );
+        state.guardar_cliente_supabase(&cli_auto).await;
+    }
+
     let regla = state.regla_descuento.read().unwrap().clone();
     let cupon_ok = req
         .cupon_aplicado
@@ -779,7 +1207,7 @@ async fn crear_orden(
 
     let factura = {
         let mut facs = state.facturas.write().unwrap();
-        let consecutivo = (facs.len() as u64) + 1;
+        let consecutivo = facs.iter().map(|f| f.consecutivo).max().unwrap_or(0) + 1;
         let nueva = FacturaAutomatica {
             consecutivo,
             numero_factura: format!("US-{:05}", consecutivo),
@@ -823,30 +1251,39 @@ async fn iniciar_pago_wompi(
 ) -> impl IntoResponse {
     let pub_key = env::var("WOMPI_PUBLIC_KEY").unwrap_or_default();
     let integrity = env::var("WOMPI_INTEGRITY_SECRET").unwrap_or_default();
-    let redirect_url =
-        env::var("WOMPI_REDIRECT_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let redirect_url = env::var("WOMPI_REDIRECT_URL")
+        .or_else(|_| env::var("FRONTEND_URL"))
+        .unwrap_or_else(|_| "http://localhost:3000".to_string());
+
     let facs = state.facturas.read().unwrap();
     let fac = match facs.iter().find(|f| f.numero_factura == req.numero_factura) {
         Some(f) => f.clone(),
         None => return (StatusCode::NOT_FOUND, "Factura no encontrada").into_response(),
     };
 
-    if pub_key.is_empty() || integrity.is_empty() {
+    let llaves_placeholder = pub_key.is_empty()
+        || integrity.is_empty()
+        || pub_key.contains("PEGA_AQUI")
+        || integrity.contains("PEGA_AQUI");
+
+    if llaves_placeholder {
         return (
             StatusCode::OK,
             Json(json!({
                 "modo_real": false,
-                "mensaje": "Wompi en espera de credenciales. Usando confirmación local."
+                "mensaje": "Wompi en espera de credenciales reales. Usando confirmación local."
             })),
         )
             .into_response();
     }
 
     let monto_centavos = fac.total_pagado_cop * 100;
+    let firma = calcular_firma_wompi(&fac.numero_factura, monto_centavos, &integrity);
     let checkout_url = format!(
-        "https://checkout.wompi.co/p/?public-key={}&currency=COP&amount-in-cents={}&reference={}&redirect-url={}",
-        pub_key, monto_centavos, fac.numero_factura, redirect_url
+        "https://checkout.wompi.co/p/?public-key={}&currency=COP&amount-in-cents={}&reference={}&signature:integrity={}&redirect-url={}",
+        pub_key, monto_centavos, fac.numero_factura, firma, redirect_url
     );
+
     (
         StatusCode::OK,
         Json(json!({
@@ -861,7 +1298,14 @@ async fn verificar_wompi_tx(
     State(state): State<Arc<AppState>>,
     Path(tx_id): Path<String>,
 ) -> impl IntoResponse {
-    let url = format!("https://production.wompi.co/v1/transactions/{}", tx_id);
+    let wompi_env = env::var("WOMPI_ENV").unwrap_or_else(|_| "sandbox".to_string());
+    let base_api = if wompi_env.eq_ignore_ascii_case("production") {
+        "https://production.wompi.co/v1/transactions"
+    } else {
+        "https://sandbox.wompi.co/v1/transactions"
+    };
+    let url = format!("{}/{}", base_api, tx_id);
+
     if let Ok(resp) = state.http.get(&url).send().await {
         if let Ok(data) = resp.json::<serde_json::Value>().await {
             let status = data["data"]["status"].as_str().unwrap_or("");
@@ -869,19 +1313,42 @@ async fn verificar_wompi_tx(
             if !reference.is_empty() {
                 let nuevo_estado = if status == "APPROVED" {
                     "PAGADO_WOMPI"
-                } else if status == "DECLINED" {
+                } else if status == "DECLINED" || status == "VOIDED" || status == "ERROR" {
                     "RECHAZADO_WOMPI"
                 } else {
                     "PENDIENTE_WOMPI"
                 };
+
                 let mut fac_actualizada = None;
+                let mut devolver_stock = Vec::new();
                 {
                     let mut facs = state.facturas.write().unwrap();
                     if let Some(f) = facs.iter_mut().find(|f| f.numero_factura == reference) {
+                        if nuevo_estado == "RECHAZADO_WOMPI" && f.estado_pago != "RECHAZADO_WOMPI" {
+                            devolver_stock = f.items.clone();
+                        }
                         f.estado_pago = nuevo_estado.to_string();
                         fac_actualizada = Some(f.clone());
                     }
                 }
+
+                if !devolver_stock.is_empty() {
+                    let mut prods_mod = Vec::new();
+                    {
+                        let mut prods = state.productos.write().unwrap();
+                        for it in devolver_stock {
+                            if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
+                                let e = p.tallas_stock.entry(it.talla).or_insert(0);
+                                *e += it.cantidad;
+                                prods_mod.push(p.clone());
+                            }
+                        }
+                    }
+                    for p in prods_mod {
+                        state.guardar_producto_supabase(&p).await;
+                    }
+                }
+
                 if let Some(f) = fac_actualizada {
                     state.guardar_factura_supabase(&f).await;
                     return (StatusCode::OK, Json(f)).into_response();
@@ -959,7 +1426,6 @@ async fn bot_whatsapp_ia(
     let msg_low = req.mensaje.to_lowercase();
     let color_pref = req.color_preferido.clone().unwrap_or_default().to_lowercase();
 
-    // Cálculo de talla de camisa/hoodie según estatura + contextura
     let talla_camisa = if contextura.contains("delgad") {
         if est < 168 {
             "XS"
@@ -990,7 +1456,6 @@ async fn bot_whatsapp_ia(
         "XL"
     };
 
-    // Cálculo de talla de jean/pantalón según género + contextura + estatura
     let es_mujer = genero_req.eq_ignore_ascii_case("Mujer")
         || msg_low.contains("mujer")
         || msg_low.contains("dama");
@@ -1030,7 +1495,6 @@ async fn bot_whatsapp_ia(
         .cloned()
         .collect();
 
-    // Filtrado inteligente por género, categoría, color o palabras clave
     let mut filtrados: Vec<Producto> = activos_con_stock
         .iter()
         .filter(|p| {
@@ -1054,7 +1518,7 @@ async fn bot_whatsapp_ia(
                 true
             };
 
-            let texto_prod = format!("{} {}", p.nombre, p.categoria).to_lowercase();
+            let texto_prod = format!("{} {} {}", p.nombre, p.categoria, p.descripcion).to_lowercase();
             let color_ok = if !color_pref.is_empty() {
                 texto_prod.contains(&color_pref)
             } else {
@@ -1066,7 +1530,6 @@ async fn bot_whatsapp_ia(
         .cloned()
         .collect();
 
-    // Si el filtro por color fue muy estricto, ampliamos manteniendo género y stock
     if filtrados.is_empty() {
         filtrados = activos_con_stock
             .iter()
@@ -1082,7 +1545,6 @@ async fn bot_whatsapp_ia(
         filtrados = activos_con_stock.clone();
     }
 
-    // Priorizar armar una pinta completa (1 parte superior + 1 parte inferior + extras hasta 4 prendas)
     let mut recomendados: Vec<Producto> = Vec::new();
     if let Some(top) = filtrados
         .iter()
@@ -1165,7 +1627,7 @@ async fn postular_empleo(
         }
     }
 
-    let radicado = format!("CV-{:04}", state.postulaciones.read().unwrap().len() + 1);
+    let radicado = format!("CV-{:04}", Local::now().timestamp() % 10000);
     let post = PostulacionEmpleo {
         id: radicado.clone(),
         fecha: Local::now().format("%Y-%m-%d %H:%M").to_string(),
@@ -1175,18 +1637,105 @@ async fn postular_empleo(
         cv_url: archivo_url,
         nombre_archivo,
     };
-    state.postulaciones.write().unwrap().push(post);
+    state.postulaciones.write().unwrap().push(post.clone());
+    state.guardar_postulacion_supabase(&post).await;
     (StatusCode::OK, Json(json!({ "radicado": radicado }))).into_response()
 }
 
 // ============================================================================
-// HANDLERS STAFF Y ADMINISTRACIÓN
+// HANDLERS STAFF Y ADMINISTRACIÓN (CLIENTES, CATÁLOGO, COLECCIÓN, EQUIPO)
 // ============================================================================
 async fn staff_login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     match validar_staff(&state, &headers, false) {
         Ok(u) => (StatusCode::OK, Json(u)).into_response(),
         Err(code) => code.into_response(),
     }
+}
+
+async fn staff_listar_clientes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(c) = validar_staff(&state, &headers, false) {
+        return c.into_response();
+    }
+    (StatusCode::OK, Json(state.clientes.read().unwrap().clone())).into_response()
+}
+
+async fn staff_crear_cliente(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(mut req): Json<CrearClienteReq>,
+) -> impl IntoResponse {
+    let user = match validar_staff(&state, &headers, false) {
+        Ok(u) => u,
+        Err(c) => return c.into_response(),
+    };
+    if req.nombre.trim().is_empty() || req.whatsapp.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Nombre completo y WhatsApp son obligatorios",
+        )
+            .into_response();
+    }
+    if req.registrado_por.trim().is_empty() {
+        req.registrado_por = user.nombre;
+    }
+    let cliente = upsert_cliente_en_memoria(&state, req);
+    state.guardar_cliente_supabase(&cliente).await;
+    (StatusCode::OK, Json(cliente)).into_response()
+}
+
+async fn staff_actualizar_cliente(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<CrearClienteReq>,
+) -> impl IntoResponse {
+    if let Err(c) = validar_staff(&state, &headers, false) {
+        return c.into_response();
+    }
+    let actualizado = {
+        let mut clientes = state.clientes.write().unwrap();
+        if let Some(c) = clientes.iter_mut().find(|c| c.id == id) {
+            if !req.nombre.trim().is_empty() {
+                c.nombre = req.nombre.trim().to_string();
+            }
+            c.documento = req.documento.trim().to_string();
+            if !req.whatsapp.trim().is_empty() {
+                c.whatsapp = req.whatsapp.trim().to_string();
+            }
+            c.email = req.email.trim().to_string();
+            c.pais = req.pais.trim().to_string();
+            c.departamento = req.departamento.trim().to_string();
+            c.ciudad = req.ciudad.trim().to_string();
+            c.direccion = req.direccion.trim().to_string();
+            c.genero_preferido = req.genero_preferido.trim().to_string();
+            c.talla_preferida = req.talla_preferida.trim().to_uppercase();
+            c.notas = req.notas.trim().to_string();
+            Some(c.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(c) = actualizado {
+        state.guardar_cliente_supabase(&c).await;
+        return (StatusCode::OK, Json(c)).into_response();
+    }
+    (StatusCode::NOT_FOUND, "Cliente no encontrado").into_response()
+}
+
+async fn staff_eliminar_cliente(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(c) = validar_staff(&state, &headers, true) {
+        return c.into_response();
+    }
+    state.clientes.write().unwrap().retain(|c| c.id != id);
+    state.eliminar_cliente_supabase(&id).await;
+    StatusCode::OK.into_response()
 }
 
 async fn admin_listar_productos(
@@ -1208,12 +1757,21 @@ async fn admin_crear_producto(
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
+    let mut imagenes = req.imagenes;
+    let mut imagen_url = req.imagen_url;
+    if imagenes.is_empty() && !imagen_url.is_empty() {
+        imagenes.push(imagen_url.clone());
+    } else if !imagenes.is_empty() && imagen_url.is_empty() {
+        imagen_url = imagenes[0].clone();
+    }
+
     let nuevo = {
         let mut prods = state.productos.write().unwrap();
-        let id = format!("US-PROD-{:03}", prods.len() + 1);
+        let id = format!("US-PROD-{:04}", Local::now().timestamp() % 10000);
         let p = Producto {
             id,
             nombre: req.nombre,
+            descripcion: req.descripcion,
             categoria: req.categoria,
             genero: req.genero,
             precio: req.precio,
@@ -1222,7 +1780,8 @@ async fn admin_crear_producto(
             activo: true,
             ultimas_unidades: req.ultimas_unidades,
             tallas_stock: req.tallas_stock,
-            imagen_url: req.imagen_url,
+            imagen_url,
+            imagenes,
         };
         prods.push(p.clone());
         p
@@ -1243,6 +1802,18 @@ async fn admin_actualizar_producto(
     let actualizado = {
         let mut prods = state.productos.write().unwrap();
         if let Some(p) = prods.iter_mut().find(|p| p.id == id) {
+            if let Some(nom) = req.nombre {
+                p.nombre = nom;
+            }
+            if let Some(desc) = req.descripcion {
+                p.descripcion = desc;
+            }
+            if let Some(cat) = req.categoria {
+                p.categoria = cat;
+            }
+            if let Some(gen) = req.genero {
+                p.genero = gen;
+            }
             if let Some(act) = req.activo {
                 p.activo = act;
             }
@@ -1258,6 +1829,15 @@ async fn admin_actualizar_producto(
             if let Some(pd) = req.precio_descuento {
                 p.precio_descuento = pd;
             }
+            if let Some(imgs) = req.imagenes {
+                p.imagenes = imgs.clone();
+                if req.imagen_url.is_none() {
+                    p.imagen_url = imgs.first().cloned().unwrap_or_default();
+                }
+            }
+            if let Some(img) = req.imagen_url {
+                p.imagen_url = img;
+            }
             Some(p.clone())
         } else {
             None
@@ -1268,6 +1848,19 @@ async fn admin_actualizar_producto(
         return (StatusCode::OK, Json(p)).into_response();
     }
     (StatusCode::NOT_FOUND, "Producto no encontrado").into_response()
+}
+
+async fn admin_eliminar_producto(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(c) = validar_staff(&state, &headers, true) {
+        return c.into_response();
+    }
+    state.productos.write().unwrap().retain(|p| p.id != id);
+    state.eliminar_producto_supabase(&id).await;
+    StatusCode::OK.into_response()
 }
 
 async fn admin_upload_media(
@@ -1288,7 +1881,7 @@ async fn admin_upload_media(
         };
         if let Ok(bytes) = field.bytes().await {
             let url = state
-                .subir_archivo_storage("catalogo", &nombre, bytes.to_vec(), &content_type)
+                .subir_archivo_storage("productos", &nombre, bytes.to_vec(), &content_type)
                 .await;
             return (StatusCode::OK, Json(json!({ "url": url, "tipo": tipo }))).into_response();
         }
@@ -1326,6 +1919,7 @@ async fn admin_actualizar_coleccion(
         return c.into_response();
     }
     *state.coleccion.write().unwrap() = nueva.clone();
+    state.guardar_config_supabase("coleccion", &nueva).await;
     (StatusCode::OK, Json(nueva)).into_response()
 }
 
@@ -1338,6 +1932,7 @@ async fn admin_actualizar_descuento(
         return c.into_response();
     }
     *state.regla_descuento.write().unwrap() = nueva.clone();
+    state.guardar_config_supabase("regla_descuento", &nueva).await;
     (StatusCode::OK, Json(nueva)).into_response()
 }
 
@@ -1381,7 +1976,7 @@ async fn admin_crear_vendedor(
                 .into_response();
         }
         let u = UsuarioStaff {
-            id: format!("STF-{:03}", Local::now().timestamp() % 10000),
+            id: format!("STF-{:04}", Local::now().timestamp() % 10000),
             nombre,
             rol,
             token_acceso,
@@ -1712,8 +2307,12 @@ async fn main() {
     let supabase_key = env::var("SUPABASE_SERVICE_ROLE_KEY")
         .or_else(|_| env::var("SUPABASE_ANON_KEY"))
         .unwrap_or_default();
-    let public_base_url =
-        env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
+    let supabase_bucket =
+        env::var("SUPABASE_BUCKET").unwrap_or_else(|_| "urban-street".to_string());
+    let public_base_url = env::var("PUBLIC_BASE_URL")
+        .or_else(|_| env::var("RENDER_EXTERNAL_URL"))
+        .or_else(|_| env::var("BACKEND_URL"))
+        .unwrap_or_else(|_| "http://localhost:8080".to_string());
 
     let mut tallas_camisa = HashMap::new();
     tallas_camisa.insert("S".to_string(), 6);
@@ -1732,6 +2331,7 @@ async fn main() {
         Producto {
             id: "US-PROD-001".to_string(),
             nombre: "Hoodie Heavyweight Royal Crown".to_string(),
+            descripcion: "Algodón peruano 100% de 450gr, corte oversize y estampado en alta densidad.".to_string(),
             categoria: "Hoodies".to_string(),
             genero: "Unisex".to_string(),
             precio: 185_000,
@@ -1741,10 +2341,12 @@ async fn main() {
             ultimas_unidades: false,
             tallas_stock: tallas_camisa,
             imagen_url: String::new(),
+            imagenes: Vec::new(),
         },
         Producto {
             id: "US-PROD-002".to_string(),
             nombre: "Jean Cargo Tactical Bogotá".to_string(),
+            descripcion: "Denim rígido premium de 14 oz con bolsillos cargo funcionales y bota recta.".to_string(),
             categoria: "Jeans".to_string(),
             genero: "Unisex".to_string(),
             precio: 175_000,
@@ -1754,6 +2356,7 @@ async fn main() {
             ultimas_unidades: true,
             tallas_stock: tallas_jean,
             imagen_url: String::new(),
+            imagenes: Vec::new(),
         },
     ];
 
@@ -1797,12 +2400,14 @@ async fn main() {
             mensaje_promo: "¡15% OFF llevando 2 o más prendas + Envío Gratis desde $280.000 COP!".to_string(),
         }),
         staff: RwLock::new(staff_inicial),
+        clientes: RwLock::new(Vec::new()),
         facturas: RwLock::new(Vec::new()),
         postulaciones: RwLock::new(Vec::new()),
         reservas: RwLock::new(Vec::new()),
         http: Client::new(),
         supabase_url,
         supabase_key,
+        supabase_bucket,
         public_base_url,
     });
 
@@ -1820,9 +2425,15 @@ async fn main() {
         .allow_headers(Any);
 
     let app = Router::new()
+        .route("/", get(health_check))
+        .route("/api/health", get(health_check))
         .route("/api/productos", get(listar_productos_publico))
         .route("/api/coleccion", get(obtener_coleccion))
+        .route("/api/nueva-coleccion", get(obtener_coleccion))
         .route("/api/regla-descuento", get(obtener_regla_descuento))
+        .route("/api/descuentos", get(obtener_regla_descuento))
+        .route("/api/clientes/registro", post(registrar_cliente_publico))
+        .route("/api/clientes/buscar/:whatsapp", get(buscar_cliente_publico))
         .route("/api/calcular-envio", post(cotizar_envio))
         .route("/api/reservar", post(reservar_talla_10min))
         .route("/api/orden", post(crear_orden))
@@ -1833,6 +2444,22 @@ async fn main() {
         .route("/api/trabaja-con-nosotros", post(postular_empleo))
         // Staff & Admin
         .route("/api/staff/login", post(staff_login))
+        .route(
+            "/api/staff/clientes",
+            get(staff_listar_clientes).post(staff_crear_cliente),
+        )
+        .route(
+            "/api/staff/clientes/:id",
+            put(staff_actualizar_cliente).delete(staff_eliminar_cliente),
+        )
+        .route(
+            "/api/admin/clientes",
+            get(staff_listar_clientes).post(staff_crear_cliente),
+        )
+        .route(
+            "/api/admin/clientes/:id",
+            put(staff_actualizar_cliente).delete(staff_eliminar_cliente),
+        )
         .route(
             "/api/staff/upload-comprobante",
             post(staff_upload_comprobante),
@@ -1851,7 +2478,10 @@ async fn main() {
             "/api/admin/productos",
             get(admin_listar_productos).post(admin_crear_producto),
         )
-        .route("/api/admin/productos/:id", put(admin_actualizar_producto))
+        .route(
+            "/api/admin/productos/:id",
+            put(admin_actualizar_producto).delete(admin_eliminar_producto),
+        )
         .route("/api/admin/upload", post(admin_upload_media))
         .route("/api/admin/coleccion", put(admin_actualizar_coleccion))
         .route(
