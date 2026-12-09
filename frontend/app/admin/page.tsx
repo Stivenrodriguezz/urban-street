@@ -1058,66 +1058,95 @@ async function sincronizarFacturaSupabaseDirecto(
     datos_completos: facNormalizada,
   };
 
-  try {
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/urban_street_facturas?on_conflict=numero_factura`,
-      {
+  const headers = {
+    apikey: SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+    "Content-Type": "application/json",
+    Prefer: "resolution=merge-duplicates,return=minimal",
+  };
+
+  const guardarEnTabla = async (tabla: string): Promise<{ ok: boolean; error?: string }> => {
+    const url = `${SUPABASE_URL}/rest/v1/${tabla}?on_conflict=numero_factura`;
+
+    try {
+      const completo = await fetch(url, {
         method: "POST",
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          "Content-Type": "application/json",
-          Prefer: "resolution=merge-duplicates,return=representation",
-        },
+        headers,
         body: JSON.stringify(registroCompleto),
-      }
-    );
+      });
 
-    if (!res.ok) {
-      const resMin = await fetch(
-        `${SUPABASE_URL}/rest/v1/urban_street_facturas?on_conflict=numero_factura`,
-        {
-          method: "POST",
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-            "Content-Type": "application/json",
-            Prefer: "resolution=merge-duplicates,return=minimal",
-          },
-          body: JSON.stringify({
-            numero_factura: numFacturaSeguro,
-            consecutivo: consecutivoSeguro,
-            fecha_emision: registroCompleto.fecha_emision,
-            cliente_nombre: registroCompleto.cliente_nombre,
-            cliente_whatsapp: registroCompleto.cliente_whatsapp,
-            ciudad: registroCompleto.ciudad,
-            vendedor_nombre: registroCompleto.vendedor_nombre,
-            metodo_pago: registroCompleto.metodo_pago,
-            detalle_items: registroCompleto.detalle_items,
-            total_pagado_cop: registroCompleto.total_pagado_cop,
-            estado_pago: registroCompleto.estado_pago,
-            despachado: registroCompleto.despachado,
-            motivo_anulacion: registroCompleto.motivo_anulacion,
-            anulado_por: registroCompleto.anulado_por,
-            datos_completos: facNormalizada,
-          }),
-        }
+      if (completo.ok) return { ok: true };
+
+      // Compatibilidad con tablas que tengan columnas opcionales distintas.
+      const minimo = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          numero_factura: numFacturaSeguro,
+          consecutivo: consecutivoSeguro,
+          fecha_emision: registroCompleto.fecha_emision,
+          cliente_nombre: registroCompleto.cliente_nombre,
+          cliente_whatsapp: registroCompleto.cliente_whatsapp,
+          ciudad: registroCompleto.ciudad,
+          vendedor_nombre: registroCompleto.vendedor_nombre,
+          metodo_pago: registroCompleto.metodo_pago,
+          detalle_items: registroCompleto.detalle_items,
+          total_pagado_cop: registroCompleto.total_pagado_cop,
+          estado_pago: registroCompleto.estado_pago,
+          despachado: registroCompleto.despachado,
+          motivo_anulacion: registroCompleto.motivo_anulacion,
+          anulado_por: registroCompleto.anulado_por,
+          datos_completos: facNormalizada,
+        }),
+      });
+
+      if (!minimo.ok) return { ok: false, error: await minimo.text() };
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
+  };
+
+  const esVentaWhatsApp = String(registroCompleto.canal_venta || "")
+    .toUpperCase()
+    .includes("WHATSAPP");
+
+  // Se conserva la tabla histórica para no afectar los procesos que ya dependen de ella.
+  const resultadoTablaOriginal = await guardarEnTabla("urban_street_facturas");
+
+  if (esVentaWhatsApp) {
+    // La tabla independiente es el respaldo principal para todas las ventas asistidas,
+    // tanto las registradas por ADMIN como por VENDEDOR.
+    const resultadoWhatsApp = await guardarEnTabla("urban_street_facturas_whatsapp");
+
+    if (!resultadoWhatsApp.ok) {
+      console.error(
+        "Error guardando venta WhatsApp en su tabla independiente:",
+        resultadoWhatsApp.error
       );
+      return {
+        ok: false,
+        error: `No se pudo guardar en urban_street_facturas_whatsapp: ${resultadoWhatsApp.error || "Error desconocido"}`,
+      };
+    }
 
-      if (!resMin.ok) {
-        const errTxt = await resMin.text();
-        console.error("Error guardando factura en Supabase:", errTxt);
-        return { ok: false, error: errTxt };
-      }
+    if (!resultadoTablaOriginal.ok) {
+      console.warn(
+        "La venta WhatsApp quedó guardada en la tabla independiente, pero no en la tabla histórica:",
+        resultadoTablaOriginal.error
+      );
     }
 
     return { ok: true };
-  } catch (e) {
-    console.error("Excepción guardando factura en Supabase:", e);
-    return { ok: false, error: String(e) };
   }
-}
 
+  if (!resultadoTablaOriginal.ok) {
+    console.error("Error guardando factura en Supabase:", resultadoTablaOriginal.error);
+    return { ok: false, error: resultadoTablaOriginal.error };
+  }
+
+  return { ok: true };
+}
 const TALLAS_INICIALES = obtenerTallasSugeridas("Hoodies", "Unisex");
 const COLORES_INICIALES = ["Negro Carbón"];
 
@@ -1421,60 +1450,96 @@ export default function UrbanStreetAdminPanel() {
 
   const cargarFacturasDesdeSupabase = async (): Promise<FacturaAutomatica[]> => {
     if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return [];
-    try {
-      const res = await fetch(
-        `${SUPABASE_URL}/rest/v1/urban_street_facturas?select=*&order=consecutivo.desc`,
-        {
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          },
-        }
-      );
-      if (!res.ok) return [];
-      const filas = await res.json();
-      if (!Array.isArray(filas)) return [];
-      return filas.map((r) => {
-        const dc = r.datos_completos && typeof r.datos_completos === "object" ? r.datos_completos : {};
-        return {
-          consecutivo: r.consecutivo ?? dc.consecutivo ?? 0,
-          numero_factura: r.numero_factura || dc.numero_factura || "",
-          fecha_emision: r.fecha_emision || dc.fecha_emision || "",
-          cliente_nombre: r.cliente_nombre || dc.cliente_nombre || "",
-          cliente_whatsapp: r.cliente_whatsapp || dc.cliente_whatsapp || "",
-          cliente_correo: r.cliente_correo || dc.cliente_correo || "",
-          pais: r.pais || dc.pais || "Colombia",
-          departamento: r.departamento || dc.departamento || "Bogotá D.C.",
-          ciudad: r.ciudad || dc.ciudad || "Bogotá D.C.",
-          direccion_envio: r.direccion_envio || dc.direccion_envio || "",
-          tipo_entrega: r.tipo_entrega || dc.tipo_entrega || "Estándar Programado",
-          fecha_entrega_programada: r.fecha_entrega_programada || dc.fecha_entrega_programada || "",
-          tiempo_estimado_entrega: r.tiempo_estimado_entrega || dc.tiempo_estimado_entrega || "",
-          canal_venta: r.canal_venta || dc.canal_venta || "WEB",
-          vendedor_nombre: r.vendedor_nombre || dc.vendedor_nombre || "Tienda Web",
-          metodo_pago: r.metodo_pago || dc.metodo_pago || "",
-          comprobante_url: r.comprobante_url ?? dc.comprobante_url ?? null,
-          items: Array.isArray(r.items) ? r.items : Array.isArray(dc.items) ? dc.items : [],
-          detalle_items: r.detalle_items || dc.detalle_items || "",
-          subtotal_prendas_cop: Number(r.subtotal_prendas_cop ?? dc.subtotal_prendas_cop ?? 0),
-          descuento_aplicado_cop: Number(r.descuento_aplicado_cop ?? dc.descuento_aplicado_cop ?? 0),
-          valor_domicilio_cop: Number(r.valor_domicilio_cop ?? dc.valor_domicilio_cop ?? 0),
-          total_pagado_cop: Number(r.total_pagado_cop ?? dc.total_pagado_cop ?? 0),
-          estado_pago: r.estado_pago || dc.estado_pago || "PAGADO",
-          despachado: Boolean(r.despachado ?? dc.despachado),
-          estado_envio: r.estado_envio || dc.estado_envio || (r.despachado ? "DESPACHADO" : "POR_DESPACHAR"),
-          transportadora: r.transportadora ?? dc.transportadora ?? null,
-          numero_guia: r.numero_guia ?? dc.numero_guia ?? null,
-          es_combo_outfit: Boolean(r.es_combo_outfit ?? dc.es_combo_outfit),
-          motivo_anulacion: r.motivo_anulacion ?? dc.motivo_anulacion ?? null,
-          anulado_por: r.anulado_por ?? dc.anulado_por ?? null,
-        } as FacturaAutomatica;
-      });
-    } catch {
-      return [];
-    }
-  };
 
+    const cargarTabla = async (tabla: string): Promise<any[]> => {
+      try {
+        const res = await fetch(
+          `${SUPABASE_URL}/rest/v1/${tabla}?select=*&order=consecutivo.desc`,
+          {
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            },
+          }
+        );
+        if (!res.ok) {
+          console.error(`No se pudieron cargar facturas desde ${tabla}:`, await res.text());
+          return [];
+        }
+        const filas = await res.json();
+        return Array.isArray(filas) ? filas : [];
+      } catch (error) {
+        console.error(`Error consultando ${tabla}:`, error);
+        return [];
+      }
+    };
+
+    const [facturasOriginales, facturasWhatsApp] = await Promise.all([
+      cargarTabla("urban_street_facturas"),
+      cargarTabla("urban_street_facturas_whatsapp"),
+    ]);
+
+    const normalizarFila = (r: any): FacturaAutomatica => {
+      const dc = r.datos_completos && typeof r.datos_completos === "object" ? r.datos_completos : {};
+      return {
+        consecutivo: r.consecutivo ?? dc.consecutivo ?? 0,
+        numero_factura: r.numero_factura || dc.numero_factura || "",
+        fecha_emision: r.fecha_emision || dc.fecha_emision || "",
+        cliente_nombre: r.cliente_nombre || dc.cliente_nombre || "",
+        cliente_whatsapp: r.cliente_whatsapp || dc.cliente_whatsapp || "",
+        cliente_correo: r.cliente_correo || dc.cliente_correo || "",
+        pais: r.pais || dc.pais || "Colombia",
+        departamento: r.departamento || dc.departamento || "Bogotá D.C.",
+        ciudad: r.ciudad || dc.ciudad || "Bogotá D.C.",
+        direccion_envio: r.direccion_envio || dc.direccion_envio || "",
+        tipo_entrega: r.tipo_entrega || dc.tipo_entrega || "Estándar Programado",
+        fecha_entrega_programada: r.fecha_entrega_programada || dc.fecha_entrega_programada || "",
+        tiempo_estimado_entrega: r.tiempo_estimado_entrega || dc.tiempo_estimado_entrega || "",
+        canal_venta: r.canal_venta || dc.canal_venta || "WEB",
+        vendedor_nombre: r.vendedor_nombre || dc.vendedor_nombre || "Tienda Web",
+        metodo_pago: r.metodo_pago || dc.metodo_pago || "",
+        comprobante_url: r.comprobante_url ?? dc.comprobante_url ?? null,
+        items: Array.isArray(r.items) ? r.items : Array.isArray(dc.items) ? dc.items : [],
+        detalle_items: r.detalle_items || dc.detalle_items || "",
+        subtotal_prendas_cop: Number(r.subtotal_prendas_cop ?? dc.subtotal_prendas_cop ?? 0),
+        descuento_aplicado_cop: Number(r.descuento_aplicado_cop ?? dc.descuento_aplicado_cop ?? 0),
+        valor_domicilio_cop: Number(r.valor_domicilio_cop ?? dc.valor_domicilio_cop ?? 0),
+        total_pagado_cop: Number(r.total_pagado_cop ?? dc.total_pagado_cop ?? 0),
+        estado_pago: r.estado_pago || dc.estado_pago || "PAGADO",
+        despachado: Boolean(r.despachado ?? dc.despachado),
+        estado_envio: r.estado_envio || dc.estado_envio || (r.despachado ? "DESPACHADO" : "POR_DESPACHAR"),
+        transportadora: r.transportadora ?? dc.transportadora ?? null,
+        numero_guia: r.numero_guia ?? dc.numero_guia ?? null,
+        es_combo_outfit: Boolean(r.es_combo_outfit ?? dc.es_combo_outfit),
+        motivo_anulacion: r.motivo_anulacion ?? dc.motivo_anulacion ?? null,
+        anulado_por: r.anulado_por ?? dc.anulado_por ?? null,
+      } as FacturaAutomatica;
+    };
+
+    // Se fusionan por número de factura. La tabla WhatsApp tiene prioridad para
+    // sus registros, mientras la tabla histórica conserva las ventas de la página web.
+    const mapa = new Map<string, FacturaAutomatica>();
+    facturasOriginales.forEach((fila) => {
+      const factura = normalizarFila(fila);
+      if (factura.numero_factura) mapa.set(factura.numero_factura, factura);
+    });
+    facturasWhatsApp.forEach((fila) => {
+      const factura = normalizarFila(fila);
+      if (factura.numero_factura) {
+        mapa.set(factura.numero_factura, {
+          ...(mapa.get(factura.numero_factura) || {}),
+          ...factura,
+          canal_venta: String(factura.canal_venta || "").toUpperCase().includes("WHATSAPP")
+            ? factura.canal_venta
+            : "WHATSAPP_STAFF",
+        });
+      }
+    });
+
+    return Array.from(mapa.values()).sort(
+      (a, b) => (Number(b.consecutivo) || 0) - (Number(a.consecutivo) || 0)
+    );
+  };
   const autenticarToken = async (token: string) => {
     const limpio = token.trim();
     if (!limpio) return;
@@ -2630,7 +2695,11 @@ export default function UrbanStreetAdminPanel() {
         limpiarCelda(f.direccion_envio),
         limpiarCelda(f.tipo_entrega),
         limpiarCelda(f.fecha_entrega_programada),
-        limpiarCelda(f.canal_venta),
+        limpiarCelda(
+          String(f.canal_venta || "").toUpperCase().includes("WHATSAPP")
+            ? "WHATSAPP"
+            : "PAGINA WEB"
+        ),
         limpiarCelda(f.vendedor_nombre),
         limpiarCelda(f.metodo_pago),
         limpiarCelda(f.detalle_items),
@@ -3948,7 +4017,7 @@ export default function UrbanStreetAdminPanel() {
               disabled={subiendoComprobante}
               className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3.5 rounded-xl text-xs shadow-lg shadow-purple-700/30"
             >
-              ✅ Generar Factura PDF, Guardar en Supabase y Descontar Stock →
+              Generar factura
             </button>
           </form>
         )}
