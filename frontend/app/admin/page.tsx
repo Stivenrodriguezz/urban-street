@@ -14,6 +14,7 @@ interface Producto {
   ultimas_unidades: boolean;
   tallas_stock: Record<string, number>;
   colores?: string[];
+  colores_stock?: Record<string, Record<string, number>>;
   stock_por_color_talla?: Record<string, Record<string, number>>;
   imagen_url: string;
   imagenes?: string[];
@@ -25,6 +26,8 @@ interface ClienteFidelizacion {
   whatsapp: string;
   email: string;
   ciudad: string;
+  departamento?: string;
+  pais?: string;
   direccion: string;
   talla_preferida: string;
   notas: string;
@@ -35,6 +38,7 @@ interface ClienteFidelizacion {
 interface UsuarioStaff {
   id: string;
   nombre: string;
+  cargo?: string;
   rol: "ADMIN" | "VENDEDOR" | string;
   token_acceso: string;
 }
@@ -44,6 +48,7 @@ interface ItemFactura {
   nombre: string;
   categoria: string;
   talla: string;
+  color?: string;
   cantidad: number;
   precio_unitario: number;
 }
@@ -54,6 +59,7 @@ interface FacturaAutomatica {
   fecha_emision: string;
   cliente_nombre: string;
   cliente_whatsapp: string;
+  cliente_correo?: string;
   pais: string;
   departamento: string;
   ciudad: string;
@@ -73,6 +79,9 @@ interface FacturaAutomatica {
   total_pagado_cop: number;
   estado_pago: string;
   despachado: boolean;
+  estado_envio?: "POR_DESPACHAR" | "DESPACHADO" | "EN_CAMINO" | "ENTREGADO" | string;
+  transportadora?: string | null;
+  numero_guia?: string | null;
   es_combo_outfit: boolean;
   motivo_anulacion?: string | null;
   anulado_por?: string | null;
@@ -152,6 +161,49 @@ interface OpcionColor {
   hex: string;
 }
 
+const EMPRESA_INFO = {
+  nombre: "URBAN STREET",
+  nit: "1014477147-3",
+  ciudad: "Bogotá, Colombia",
+  contacto: "311 348 9347",
+};
+
+const UBICACIONES_DISPONIBLES: Record<string, Record<string, string[]>> = {
+  Colombia: {
+    "Bogotá D.C.": ["Bogotá D.C."],
+    Cundinamarca: ["Soacha", "Chía", "Cajicá", "Zipaquirá", "Funza", "Mosquera", "Madrid", "Fusagasugá"],
+    Antioquia: ["Medellín", "Envigado", "Itagüí", "Bello", "Rionegro", "Sabaneta"],
+    "Valle del Cauca": ["Cali", "Palmira", "Jamundí", "Yumbo", "Tuluá"],
+    Atlántico: ["Barranquilla", "Soledad", "Puerto Colombia"],
+    Santander: ["Bucaramanga", "Floridablanca", "Girón", "Piedecuesta"],
+    Bolívar: ["Cartagena", "Turbaco"],
+    Risaralda: ["Pereira", "Dosquebradas"],
+    Caldas: ["Manizales", "Villamaría"],
+    Quindío: ["Armenia", "Calarcá"],
+    Tolima: ["Ibagué", "Espinal"],
+    Huila: ["Neiva", "Pitalito"],
+    Meta: ["Villavicencio", "Acacías"],
+    "Norte de Santander": ["Cúcuta", "Villa del Rosario"],
+    Magdalena: ["Santa Marta", "Ciénaga"],
+    Boyacá: ["Tunja", "Duitama", "Sogamoso"],
+    Nariño: ["Pasto", "Ipiales"],
+    Cesar: ["Valledupar", "Aguachica"],
+    Córdoba: ["Montería", "Cereté"],
+  },
+  "Estados Unidos": {
+    Florida: ["Miami", "Orlando", "Tampa", "Fort Lauderdale"],
+    "New York": ["New York City", "Brooklyn", "Queens"],
+    California: ["Los Angeles", "San Diego", "San Francisco"],
+    Texas: ["Houston", "Dallas", "Austin"],
+  },
+  España: {
+    Madrid: ["Madrid", "Móstoles", "Alcalá de Henares"],
+    Cataluña: ["Barcelona", "Hospitalet de Llobregat"],
+    Valencia: ["Valencia", "Alicante"],
+    Andalucía: ["Sevilla", "Málaga"],
+  },
+};
+
 const CATALOGO_COLORES: OpcionColor[] = [
   { nombre: "Negro Carbón", hex: "#111115" },
   { nombre: "Blanco Hueso", hex: "#F4F4F5" },
@@ -176,6 +228,559 @@ const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || "")
   .replace(/\/+$/, "");
 const SUPABASE_ANON_KEY = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
 const SUPABASE_BUCKET = "urban-street";
+
+function escaparHtml(texto: string): string {
+  return String(texto || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function extraerFechaISO(fechaStr?: string): string {
+  if (!fechaStr) return "";
+  const matchISO = fechaStr.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (matchISO) return `${matchISO[1]}-${matchISO[2]}-${matchISO[3]}`;
+  const matchLatam = fechaStr.match(/(\d{2})\/(\d{2})\/(\d{4})/);
+  if (matchLatam) return `${matchLatam[3]}-${matchLatam[2]}-${matchLatam[1]}`;
+  const d = new Date(fechaStr);
+  if (!Number.isNaN(d.getTime())) {
+    return d.toISOString().slice(0, 10);
+  }
+  return "";
+}
+
+function obtenerTextoEstadoLogistico(fac: FacturaAutomatica): {
+  etiqueta: string;
+  clase: string;
+} {
+  if (fac.estado_pago === "ANULADA") {
+    return { etiqueta: "❌ ANULADA", clase: "bg-rose-600/20 text-rose-300" };
+  }
+  if (fac.estado_envio === "EN_CAMINO" || fac.numero_guia) {
+    return {
+      etiqueta: `🚚 EN CAMINO${fac.transportadora ? ` (${fac.transportadora})` : ""}`,
+      clase: "bg-amber-500/20 text-amber-300 border border-amber-500/30",
+    };
+  }
+  if (fac.estado_envio === "ENTREGADO") {
+    return {
+      etiqueta: "✅ ENTREGADO",
+      clase: "bg-emerald-600/20 text-emerald-300",
+    };
+  }
+  if (fac.despachado || fac.estado_envio === "DESPACHADO") {
+    return {
+      etiqueta: "📦 DESPACHADO",
+      clase: "bg-sky-600/20 text-sky-300",
+    };
+  }
+  return {
+    etiqueta: "⏳ POR DESPACHAR",
+    clase: "bg-zinc-800 text-zinc-300",
+  };
+}
+
+function calcularTarifaDomicilioEstimada(
+  pais: string,
+  ciudad: string,
+  tipoEntrega: string,
+  subtotalNeto: number,
+  regla: ReglaDescuento | null
+): number {
+  if (subtotalNeto <= 0) return 0;
+
+  if (
+    regla?.activa &&
+    regla.envio_gratis_desde_cop > 0 &&
+    subtotalNeto >= regla.envio_gratis_desde_cop
+  ) {
+    return 0;
+  }
+
+  const paisNorm = pais.trim().toLowerCase();
+  if (paisNorm && paisNorm !== "colombia") {
+    return 85000;
+  }
+
+  const ciudadNorm = ciudad
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const esBogota =
+    ciudadNorm.includes("bogota") ||
+    ciudadNorm.includes("soacha") ||
+    ciudadNorm.includes("chia") ||
+    ciudadNorm.includes("cajica") ||
+    ciudadNorm.includes("funza") ||
+    ciudadNorm.includes("mosquera") ||
+    ciudadNorm.includes("madrid");
+
+  if (tipoEntrega === "Express Hoy Mismo") {
+    return esBogota ? 18000 : 28000;
+  }
+
+  return esBogota ? 9500 : 16000;
+}
+
+function imprimirFacturaPDF(fac: FacturaAutomatica, emailCliente = "") {
+  if (typeof window === "undefined") return;
+  const correoMostrar = emailCliente || fac.cliente_correo || "";
+
+  const filasItemsHtml =
+    Array.isArray(fac.items) && fac.items.length > 0
+      ? fac.items
+          .map((it, idx) => {
+            const subtotalLinea = (it.precio_unitario || 0) * (it.cantidad || 1);
+            return `
+              <tr>
+                <td>${idx + 1}</td>
+                <td>
+                  <strong>${escaparHtml(it.nombre)}</strong>
+                  ${it.color ? `<span class="badge-color">Color: ${escaparHtml(it.color)}</span>` : ""}
+                </td>
+                <td class="center">${escaparHtml(it.talla)}</td>
+                <td class="center">${it.cantidad}</td>
+                <td class="right">$${Number(it.precio_unitario || 0).toLocaleString("es-CO")}</td>
+                <td class="right"><strong>$${subtotalLinea.toLocaleString("es-CO")}</strong></td>
+              </tr>
+            `;
+          })
+          .join("")
+      : `
+        <tr>
+          <td>1</td>
+          <td>${escaparHtml(fac.detalle_items || "Prendas Urban Street")}</td>
+          <td class="center">-</td>
+          <td class="center">1</td>
+          <td class="right">$${Number(fac.subtotal_prendas_cop || 0).toLocaleString("es-CO")}</td>
+          <td class="right"><strong>$${Number(fac.subtotal_prendas_cop || 0).toLocaleString("es-CO")}</strong></td>
+        </tr>
+      `;
+
+  const domicilioTexto =
+    Number(fac.valor_domicilio_cop || 0) === 0
+      ? '<span class="gratis">GRATIS ($0 COP)</span>'
+      : `$${Number(fac.valor_domicilio_cop).toLocaleString("es-CO")} COP`;
+
+  const guiaHtml =
+    fac.transportadora || fac.numero_guia
+      ? `<p><strong>Transportadora / Guía:</strong> ${escaparHtml(
+          fac.transportadora || "Asignada"
+        )} ${fac.numero_guia ? `• Guía #${escaparHtml(fac.numero_guia)}` : ""}</p>`
+      : "";
+
+  const htmlFactura = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Factura ${escaparHtml(fac.numero_factura)} - ${EMPRESA_INFO.nombre}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
+      color: #111827;
+      background: #ffffff;
+      padding: 28px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .sheet {
+      max-width: 800px;
+      margin: 0 auto;
+      border: 1.5px solid #e5e7eb;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .header {
+      background: #09090b;
+      color: #ffffff;
+      padding: 24px 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      border-bottom: 4px solid #9333ea;
+    }
+    .brand h1 {
+      font-size: 24px;
+      font-weight: 900;
+      letter-spacing: 1px;
+      font-style: italic;
+    }
+    .brand h1 span { color: #a855f7; }
+    .brand p { color: #d4d4d8; font-size: 11px; margin-top: 3px; }
+    .doc-box {
+      text-align: right;
+      background: #18181b;
+      border: 1px solid #3f3f46;
+      padding: 12px 16px;
+      border-radius: 8px;
+    }
+    .doc-box .label { font-size: 10px; text-transform: uppercase; color: #a1a1aa; letter-spacing: 1px; }
+    .doc-box .num { font-size: 18px; font-weight: 900; color: #c084fc; margin: 2px 0; }
+    .doc-box .fecha { font-size: 11px; color: #e4e4e7; }
+    .grid-info {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      padding: 20px 28px;
+      background: #fafafa;
+      border-bottom: 1px solid #e5e7eb;
+    }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .card h3 {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: #7e22ce;
+      margin-bottom: 6px;
+      font-weight: 800;
+    }
+    .card p { font-size: 11.5px; color: #1f2937; margin-bottom: 2px; }
+    .table-wrap { padding: 20px 28px 10px; }
+    table { width: 100%; border-collapse: collapse; }
+    th {
+      background: #18181b;
+      color: #ffffff;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      padding: 9px 10px;
+      text-align: left;
+    }
+    td {
+      padding: 10px;
+      border-bottom: 1px solid #e5e7eb;
+      font-size: 11.5px;
+      vertical-align: middle;
+    }
+    .badge-color {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 6px;
+      font-size: 10px;
+      background: #f3e8ff;
+      color: #6b21a8;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+    .center { text-align: center; }
+    .right { text-align: right; }
+    .totales-wrap {
+      padding: 12px 28px 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 20px;
+    }
+    .notas-legales {
+      max-width: 54%;
+      font-size: 10.5px;
+      color: #4b5563;
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .totales-box {
+      width: 42%;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .tot-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid #f3f4f6;
+      font-size: 11.5px;
+    }
+    .tot-row.desc { color: #059669; font-weight: 700; }
+    .tot-row.final {
+      background: #09090b;
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 900;
+      border-bottom: none;
+    }
+    .tot-row.final span:last-child { color: #c084fc; }
+    .gratis { color: #059669; font-weight: 800; }
+    .footer {
+      text-align: center;
+      padding: 12px 20px;
+      background: #f3f4f6;
+      font-size: 10px;
+      color: #6b7280;
+      border-top: 1px solid #e5e7eb;
+    }
+    @media print {
+      body { padding: 0; }
+      .sheet { border: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="header">
+      <div class="brand">
+        <h1>URBAN <span>STREET</span></h1>
+        <p><strong>NIT:</strong> ${EMPRESA_INFO.nit}</p>
+        <p>${EMPRESA_INFO.ciudad} • <strong>Contacto / WhatsApp:</strong> ${EMPRESA_INFO.contacto}</p>
+        <p>Moda Streetwear Exclusiva • Ventas Web y Asesoría Directa</p>
+      </div>
+      <div class="doc-box">
+        <div class="label">Comprobante de Venta</div>
+        <div class="num">${escaparHtml(fac.numero_factura)}</div>
+        <div class="fecha">Fecha: ${escaparHtml(fac.fecha_emision)}</div>
+        <div class="fecha">Estado: <strong>${escaparHtml(fac.estado_pago)}</strong></div>
+      </div>
+    </div>
+
+    <div class="grid-info">
+      <div class="card">
+        <h3>Datos del Cliente</h3>
+        <p><strong>Nombre:</strong> ${escaparHtml(fac.cliente_nombre)}</p>
+        <p><strong>WhatsApp:</strong> ${escaparHtml(fac.cliente_whatsapp)}</p>
+        ${correoMostrar ? `<p><strong>Correo:</strong> ${escaparHtml(correoMostrar)}</p>` : ""}
+        <p><strong>Destino:</strong> ${escaparHtml(fac.ciudad)}, ${escaparHtml(fac.departamento)} (${escaparHtml(fac.pais)})</p>
+        <p><strong>Dirección:</strong> ${escaparHtml(fac.direccion_envio)}</p>
+      </div>
+      <div class="card">
+        <h3>Detalles de Operación y Entrega</h3>
+        <p><strong>Canal:</strong> ${escaparHtml(fac.canal_venta)}</p>
+        <p><strong>Asesor:</strong> ${escaparHtml(fac.vendedor_nombre)}</p>
+        <p><strong>Método de Pago:</strong> ${escaparHtml(fac.metodo_pago)}</p>
+        <p><strong>Tipo de Entrega:</strong> ${escaparHtml(fac.tipo_entrega)}</p>
+        <p><strong>Programación:</strong> ${escaparHtml(fac.fecha_entrega_programada)}</p>
+        ${guiaHtml}
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 36px;">#</th>
+            <th>Prenda / Descripción</th>
+            <th class="center" style="width: 70px;">Talla</th>
+            <th class="center" style="width: 65px;">Cant.</th>
+            <th class="right" style="width: 115px;">Vr. Unitario</th>
+            <th class="right" style="width: 120px;">Subtotal</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${filasItemsHtml}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="totales-wrap">
+      <div class="notas-legales">
+        <strong>Condiciones y Garantía Urban Street:</strong><br/>
+        • Cambios por talla dentro de los 5 días hábiles siguientes a la entrega con etiquetas originales y sin uso. <strong>En caso de realizarse un cambio de prenda, el cliente asume el valor total de los domicilios o envíos correspondientes.</strong><br/>
+        • Documento emitido por <strong>${EMPRESA_INFO.nombre}</strong> (NIT ${EMPRESA_INFO.nit}) en ${EMPRESA_INFO.ciudad}.<br/>
+        • Línea oficial de atención y soporte: <strong>${EMPRESA_INFO.contacto}</strong>.
+      </div>
+
+      <div class="totales-box">
+        <div class="tot-row">
+          <span>Subtotal Prendas:</span>
+          <span>$${Number(fac.subtotal_prendas_cop || 0).toLocaleString("es-CO")} COP</span>
+        </div>
+        ${
+          Number(fac.descuento_aplicado_cop || 0) > 0
+            ? `<div class="tot-row desc">
+                <span>Descuento Aplicado:</span>
+                <span>-$${Number(fac.descuento_aplicado_cop).toLocaleString("es-CO")} COP</span>
+              </div>`
+            : ""
+        }
+        <div class="tot-row">
+          <span>Domicilio / Envío:</span>
+          <span>${domicilioTexto}</span>
+        </div>
+        <div class="tot-row final">
+          <span>TOTAL PAGADO:</span>
+          <span>$${Number(fac.total_pagado_cop || 0).toLocaleString("es-CO")} COP</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      ¡Gracias por vestir con URBAN STREET! • NIT ${EMPRESA_INFO.nit} • ${EMPRESA_INFO.ciudad} • Tel: ${EMPRESA_INFO.contacto}
+    </div>
+  </div>
+  <script>
+    window.onload = function() {
+      setTimeout(function() { window.print(); }, 250);
+    };
+  </script>
+</body>
+</html>`;
+
+  const ventana = window.open("", "_blank", "width=900,height=780");
+  if (ventana) {
+    ventana.document.open();
+    ventana.document.write(htmlFactura);
+    ventana.document.close();
+  }
+}
+
+function imprimirReporteDashboardPDF(metricas: {
+  rangoAplicado: string;
+  totalVentasCop: number;
+  ingresosConfirmados: number;
+  ingresosPendientes: number;
+  totalVentaConDomicilio: number;
+  cantVentasConDomicilio: number;
+  ingresosDomicilios: number;
+  ingresosSoloPrendas: number;
+  facturasPagadas: number;
+  facturasPendientes: number;
+  cantidadVentasValidas: number;
+  facturasAnuladas: number;
+  totalAnuladoCop: number;
+  ticketPromedio: number;
+  prendasVendidas: number;
+  porVendedor: MetricaItem[];
+  prendasTop: MetricaItem[];
+  tallasTop: MetricaItem[];
+  ciudadesTop: MetricaItem[];
+}) {
+  if (typeof window === "undefined") return;
+
+  const renderTabla = (titulo: string, items: MetricaItem[]) => `
+    <div class="box">
+      <h3>${escaparHtml(titulo)}</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>Concepto</th>
+            <th class="center">Cant.</th>
+            <th class="right">Ingresos COP</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            items.length === 0
+              ? '<tr><td colspan="3" class="center">Sin registros en este rango</td></tr>'
+              : items
+                  .slice(0, 12)
+                  .map(
+                    (it) => `
+                  <tr>
+                    <td>${escaparHtml(it.etiqueta)}</td>
+                    <td class="center">${it.cantidad}</td>
+                    <td class="right"><strong>$${Number(it.ingresos_cop || 0).toLocaleString("es-CO")}</strong></td>
+                  </tr>`
+                  )
+                  .join("")
+          }
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  const html = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Reporte Gerencial ${EMPRESA_INFO.nombre}</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: 'Segoe UI', Arial, sans-serif; color: #111827; padding: 24px; font-size: 11.5px; }
+    .header { background: #09090b; color: #fff; padding: 20px 24px; border-radius: 10px; border-bottom: 4px solid #9333ea; display: flex; justify-content: space-between; align-items: center; }
+    .header h1 { font-size: 20px; font-weight: 900; font-style: italic; }
+    .header h1 span { color: #a855f7; }
+    .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 18px 0; }
+    .kpi { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; background: #fafafa; }
+    .kpi span { font-size: 10px; text-transform: uppercase; color: #6b7280; font-weight: 700; display: block; }
+    .kpi strong { font-size: 16px; color: #111827; display: block; margin-top: 3px; }
+    .kpi.highlight { border-color: #9333ea; background: #faf5ff; }
+    .kpi.highlight strong { color: #7e22ce; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .box { border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; }
+    .box h3 { font-size: 11px; text-transform: uppercase; color: #7e22ce; margin-bottom: 8px; }
+    table { width: 100%; border-collapse: collapse; }
+    th { background: #18181b; color: #fff; padding: 6px 8px; font-size: 9.5px; text-transform: uppercase; text-align: left; }
+    td { padding: 6px 8px; border-bottom: 1px solid #e5e7eb; font-size: 11px; }
+    .center { text-align: center; }
+    .right { text-align: right; }
+    .footer { margin-top: 18px; text-align: center; font-size: 10px; color: #6b7280; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>URBAN <span>STREET</span> • REPORTE FINANCIERO</h1>
+      <p>NIT ${EMPRESA_INFO.nit} • ${EMPRESA_INFO.ciudad}</p>
+    </div>
+    <div style="text-align:right">
+      <div style="font-size:10px;color:#a1a1aa;text-transform:uppercase">Filtro Aplicado</div>
+      <div style="font-size:13px;font-weight:900;color:#c084fc">${escaparHtml(metricas.rangoAplicado)}</div>
+      <div style="font-size:10px;color:#d4d4d8">Generado: ${new Date().toLocaleString("es-CO")}</div>
+    </div>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi highlight">
+      <span>Total de Ventas (Ingresos Totales)</span>
+      <strong>$${metricas.totalVentasCop.toLocaleString("es-CO")} COP</strong>
+      <small>Confirmado: $${metricas.ingresosConfirmados.toLocaleString("es-CO")} | Pendiente: $${metricas.ingresosPendientes.toLocaleString("es-CO")}</small>
+    </div>
+    <div class="kpi">
+      <span>Total Ventas con Domicilio</span>
+      <strong>$${metricas.totalVentaConDomicilio.toLocaleString("es-CO")} COP</strong>
+      <small>${metricas.cantVentasConDomicilio} pedido(s) con envío cobrado</small>
+    </div>
+    <div class="kpi">
+      <span>Ingresos Solo Domicilio</span>
+      <strong>$${metricas.ingresosDomicilios.toLocaleString("es-CO")} COP</strong>
+      <small>Neto solo prendas: $${metricas.ingresosSoloPrendas.toLocaleString("es-CO")}</small>
+    </div>
+    <div class="kpi">
+      <span>Cantidad de Ventas</span>
+      <strong>${metricas.cantidadVentasValidas} venta(s)</strong>
+      <small>${metricas.facturasPagadas} pagadas • ${metricas.facturasPendientes} pendientes • ${metricas.prendasVendidas} prendas</small>
+    </div>
+    <div class="kpi">
+      <span>Ticket Promedio</span>
+      <strong>$${metricas.ticketPromedio.toLocaleString("es-CO")} COP</strong>
+    </div>
+    <div class="kpi">
+      <span>Facturas Anuladas</span>
+      <strong>${metricas.facturasAnuladas} ($${metricas.totalAnuladoCop.toLocaleString("es-CO")})</strong>
+    </div>
+  </div>
+
+  <div class="grid">
+    ${renderTabla("Ventas por Asesor / Canal", metricas.porVendedor)}
+    ${renderTabla("Prendas Más Vendidas", metricas.prendasTop)}
+    ${renderTabla("Tallas Más Solicitadas", metricas.tallasTop)}
+    ${renderTabla("Ciudades Principales", metricas.ciudadesTop)}
+  </div>
+
+  <div class="footer">
+    Documento interno generado desde el Panel Gerencial ${EMPRESA_INFO.nombre}
+  </div>
+  <script>window.onload = function() { setTimeout(function() { window.print(); }, 250); };</script>
+</body>
+</html>`;
+
+  const w = window.open("", "_blank", "width=950,height=800");
+  if (w) {
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+  }
+}
 
 function resolverUrlMedia(url?: string | null): string {
   if (!url) return "";
@@ -300,8 +905,12 @@ async function subirArchivoStorage(
   file: File,
   carpeta: "productos" | "coleccion" | "comprobantes",
   tokenStaff: string
-): Promise<{ url: string; tipo: "video" | "imagen" } | null> {
-  const tipoMedia: "video" | "imagen" = file.type.startsWith("video/") ? "video" : "imagen";
+): Promise<{ url: string; tipo: "video" | "imagen" | "archivo" } | null> {
+  const tipoMedia: "video" | "imagen" | "archivo" = file.type.startsWith("video/")
+    ? "video"
+    : file.type.startsWith("image/")
+    ? "imagen"
+    : "archivo";
 
   if (SUPABASE_URL && SUPABASE_ANON_KEY) {
     const ext = file.name.split(".").pop()?.replace(/[^a-zA-Z0-9]/g, "") || "bin";
@@ -351,33 +960,161 @@ async function subirArchivoStorage(
   return null;
 }
 
-async function sincronizarExtrasProductoSupabase(
-  id: string,
-  descripcion: string,
-  imagenes: string[],
-  colores?: string[],
-  stockPorColorTalla?: Record<string, Record<string, number>>
-) {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !id) return;
+async function sincronizarProductoSupabaseDirecto(prod: Partial<Producto> & { id: string }) {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !prod.id) return;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/productos?id=eq.${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-        "Content-Type": "application/json",
-        Prefer: "return=minimal",
-      },
-      body: JSON.stringify({
-        descripcion,
-        imagenes,
-        imagen_url: imagenes[0] || "",
-        ...(colores ? { colores } : {}),
-        ...(stockPorColorTalla ? { stock_por_color_talla: stockPorColorTalla } : {}),
-      }),
-    });
+    const resPatch = await fetch(
+      `${SUPABASE_URL}/rest/v1/productos?id=eq.${encodeURIComponent(prod.id)}`,
+      {
+        method: "PATCH",
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          "Content-Type": "application/json",
+          Prefer: "return=representation",
+        },
+        body: JSON.stringify(prod),
+      }
+    );
+
+    if (resPatch.ok) {
+      const filas = await resPatch.json().catch(() => []);
+      if (Array.isArray(filas) && filas.length === 0) {
+        await fetch(`${SUPABASE_URL}/rest/v1/productos`, {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            "Content-Type": "application/json",
+            Prefer: "resolution=merge-duplicates,return=minimal",
+          },
+          body: JSON.stringify(prod),
+        });
+      }
+    }
   } catch {
-    // Si alguna columna aún no existe en Supabase, no bloquea el flujo
+    // Respaldo no bloqueante
+  }
+}
+
+async function sincronizarFacturaSupabaseDirecto(
+  fac: FacturaAutomatica
+): Promise<{ ok: boolean; error?: string }> {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return { ok: false, error: "Variables de Supabase no configuradas" };
+  }
+
+  const numFacturaSeguro =
+    fac.numero_factura && fac.numero_factura.trim() !== ""
+      ? fac.numero_factura.trim()
+      : `FAC-WA-${Date.now()}`;
+
+  const consecutivoSeguro =
+    Number(fac.consecutivo) > 0 ? Number(fac.consecutivo) : Math.floor(Date.now() / 1000);
+
+  const estadoEnvioSeguro =
+    fac.estado_envio ||
+    (fac.numero_guia ? "EN_CAMINO" : fac.despachado ? "DESPACHADO" : "POR_DESPACHAR");
+
+  const facNormalizada: FacturaAutomatica = {
+    ...fac,
+    numero_factura: numFacturaSeguro,
+    consecutivo: consecutivoSeguro,
+    estado_envio: estadoEnvioSeguro,
+  };
+
+  const registroCompleto = {
+    numero_factura: numFacturaSeguro,
+    consecutivo: consecutivoSeguro,
+    fecha_emision: fac.fecha_emision || new Date().toISOString().slice(0, 19).replace("T", " "),
+    cliente_nombre: fac.cliente_nombre || "",
+    cliente_whatsapp: fac.cliente_whatsapp || "",
+    cliente_correo: fac.cliente_correo || "",
+    pais: fac.pais || "Colombia",
+    departamento: fac.departamento || "Bogotá D.C.",
+    ciudad: fac.ciudad || "Bogotá D.C.",
+    direccion_envio: fac.direccion_envio || "",
+    tipo_entrega: fac.tipo_entrega || "Estándar Programado",
+    fecha_entrega_programada: fac.fecha_entrega_programada || "",
+    tiempo_estimado_entrega: fac.tiempo_estimado_entrega || "1 a 2 días hábiles",
+    canal_venta: fac.canal_venta || "WHATSAPP_STAFF",
+    vendedor_nombre: fac.vendedor_nombre || "Staff",
+    metodo_pago: fac.metodo_pago || "TRANSFERENCIA_RECIBIDA",
+    comprobante_url: fac.comprobante_url || null,
+    items: fac.items || [],
+    detalle_items: fac.detalle_items || "",
+    subtotal_prendas_cop: Number(fac.subtotal_prendas_cop || 0),
+    descuento_aplicado_cop: Number(fac.descuento_aplicado_cop || 0),
+    valor_domicilio_cop: Number(fac.valor_domicilio_cop || 0),
+    total_pagado_cop: Number(fac.total_pagado_cop || 0),
+    estado_pago: fac.estado_pago || "PAGADO",
+    despachado: Boolean(fac.despachado || estadoEnvioSeguro !== "POR_DESPACHAR"),
+    estado_envio: estadoEnvioSeguro,
+    transportadora: fac.transportadora || null,
+    numero_guia: fac.numero_guia || null,
+    es_combo_outfit: Boolean(fac.es_combo_outfit),
+    motivo_anulacion: fac.motivo_anulacion || null,
+    anulado_por: fac.anulado_por || null,
+    datos_completos: facNormalizada,
+  };
+
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/urban_street_facturas?on_conflict=numero_factura`,
+      {
+        method: "POST",
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates,return=representation",
+        },
+        body: JSON.stringify(registroCompleto),
+      }
+    );
+
+    if (!res.ok) {
+      const resMin = await fetch(
+        `${SUPABASE_URL}/rest/v1/urban_street_facturas?on_conflict=numero_factura`,
+        {
+          method: "POST",
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            "Content-Type": "application/json",
+            Prefer: "resolution=merge-duplicates,return=minimal",
+          },
+          body: JSON.stringify({
+            numero_factura: numFacturaSeguro,
+            consecutivo: consecutivoSeguro,
+            fecha_emision: registroCompleto.fecha_emision,
+            cliente_nombre: registroCompleto.cliente_nombre,
+            cliente_whatsapp: registroCompleto.cliente_whatsapp,
+            ciudad: registroCompleto.ciudad,
+            vendedor_nombre: registroCompleto.vendedor_nombre,
+            metodo_pago: registroCompleto.metodo_pago,
+            detalle_items: registroCompleto.detalle_items,
+            total_pagado_cop: registroCompleto.total_pagado_cop,
+            estado_pago: registroCompleto.estado_pago,
+            despachado: registroCompleto.despachado,
+            motivo_anulacion: registroCompleto.motivo_anulacion,
+            anulado_por: registroCompleto.anulado_por,
+            datos_completos: facNormalizada,
+          }),
+        }
+      );
+
+      if (!resMin.ok) {
+        const errTxt = await resMin.text();
+        console.error("Error guardando factura en Supabase:", errTxt);
+        return { ok: false, error: errTxt };
+      }
+    }
+
+    return { ok: true };
+  } catch (e) {
+    console.error("Excepción guardando factura en Supabase:", e);
+    return { ok: false, error: String(e) };
   }
 }
 
@@ -404,6 +1141,14 @@ export default function UrbanStreetAdminPanel() {
   const [reglaDescuento, setReglaDescuento] = useState<ReglaDescuento | null>(null);
   const [postulaciones, setPostulaciones] = useState<PostulacionEmpleo[]>([]);
 
+  // Modal detalle pedido + logística (guía / transportadora / comprobante)
+  const [pedidoSeleccionadoModal, setPedidoSeleccionadoModal] = useState<FacturaAutomatica | null>(
+    null
+  );
+  const [guiaModalTransportadora, setGuiaModalTransportadora] = useState("Interrapidísimo");
+  const [guiaModalNumero, setGuiaModalNumero] = useState("");
+  const [subiendoCompPedido, setSubiendoCompPedido] = useState(false);
+
   // CRM y Fidelización de Clientes
   const [clientesLista, setClientesLista] = useState<ClienteFidelizacion[]>([]);
   const [cliNombre, setCliNombre] = useState("");
@@ -418,16 +1163,17 @@ export default function UrbanStreetAdminPanel() {
     "TODOS" | "VIP" | "FRECUENTE" | "NUEVO"
   >("TODOS");
   const [guardandoCliente, setGuardandoCliente] = useState(false);
+  const [clienteEditandoModal, setClienteEditandoModal] = useState<ClienteFidelizacion | null>(null);
 
   const [periodoDash, setPeriodoDash] = useState("todo");
   const [fechaIniDash, setFechaIniDash] = useState("");
   const [fechaFinDash, setFechaFinDash] = useState("");
   const [filtroPedidos, setFiltroPedidos] = useState<
-    "TODOS" | "PENDIENTE_DESPACHO" | "DESPACHADOS" | "ANULADOS"
+    "TODOS" | "PENDIENTE_DESPACHO" | "EN_CAMINO" | "DESPACHADOS" | "ANULADOS"
   >("TODOS");
   const [busquedaPedido, setBusquedaPedido] = useState("");
 
-  // Formulario Nueva Prenda (con colores, color personalizado, tallas por género/categoría y matriz color x talla)
+  // Formulario Nueva Prenda
   const [prodNombre, setProdNombre] = useState("");
   const [prodDescripcion, setProdDescripcion] = useState("");
   const [prodCategoria, setProdCategoria] = useState("Hoodies");
@@ -449,7 +1195,7 @@ export default function UrbanStreetAdminPanel() {
   const [subiendoMediaProd, setSubiendoMediaProd] = useState(false);
   const [progresoSubidaProd, setProgresoSubidaProd] = useState("");
 
-  // Edición de catálogo existente (incluye color x talla y color personalizado)
+  // Edición de catálogo existente
   const [stockEditando, setStockEditando] = useState<Record<string, Record<string, number>>>({});
   const [matrizEditando, setMatrizEditando] = useState<
     Record<string, Record<string, Record<string, number>>>
@@ -463,18 +1209,25 @@ export default function UrbanStreetAdminPanel() {
   >({});
   const [subiendoExtraProdId, setSubiendoExtraProdId] = useState<string | null>(null);
 
+  // Equipo Staff y Ascensos
   const [staffNombre, setStaffNombre] = useState("");
+  const [staffCargo, setStaffCargo] = useState("Asesor Comercial");
   const [staffRol, setStaffRol] = useState<"VENDEDOR" | "ADMIN">("VENDEDOR");
   const [staffToken, setStaffToken] = useState("");
+  const [staffEditandoModal, setStaffEditandoModal] = useState<UsuarioStaff | null>(null);
 
+  // Venta Asistida WhatsApp / POS
   const [ventaItems, setVentaItems] = useState<
-    { producto_id: string; talla: string; cantidad: number }[]
+    { producto_id: string; talla: string; color: string; cantidad: number }[]
   >([]);
   const [selProdId, setSelProdId] = useState("");
+  const [selColor, setSelColor] = useState("");
   const [selTalla, setSelTalla] = useState("");
   const [selCant, setSelCant] = useState(1);
+  const [busquedaClienteVenta, setBusquedaClienteVenta] = useState("");
   const [vClienteNombre, setVClienteNombre] = useState("");
   const [vClienteWa, setVClienteWa] = useState("");
+  const [vClienteEmail, setVClienteEmail] = useState("");
   const [vPais, setVPais] = useState("Colombia");
   const [vDepto, setVDepto] = useState("Bogotá D.C.");
   const [vCiudad, setVCiudad] = useState("Bogotá D.C.");
@@ -483,6 +1236,8 @@ export default function UrbanStreetAdminPanel() {
   const [vFechaEntrega, setVFechaEntrega] = useState("Mañana | 2:00 PM - 6:00 PM");
   const [vMetodoPago, setVMetodoPago] = useState("TRANSFERENCIA_RECIBIDA");
   const [vComprobanteUrl, setVComprobanteUrl] = useState("");
+  const [vComprobanteNombre, setVComprobanteNombre] = useState("");
+  const [vDomicilioManual, setVDomicilioManual] = useState<string>("");
   const [subiendoComprobante, setSubiendoComprobante] = useState(false);
 
   const [facturaAnularModal, setFacturaAnularModal] = useState<string | null>(null);
@@ -491,10 +1246,15 @@ export default function UrbanStreetAdminPanel() {
 
   const mostrarAviso = (msg: string) => {
     setAviso(msg);
-    setTimeout(() => setAviso(null), 5000);
+    setTimeout(() => setAviso(null), 5500);
   };
 
-  // Helpers para sincronizar Colores + Tallas + Stock por Color y Talla en el formulario de creación
+  const abrirModalPedido = (fac: FacturaAutomatica) => {
+    setPedidoSeleccionadoModal(fac);
+    setGuiaModalTransportadora(fac.transportadora || "Interrapidísimo");
+    setGuiaModalNumero(fac.numero_guia || "");
+  };
+
   const aplicarPresetTallasYGenero = (nuevaCat: string, nuevoGen: string) => {
     const base = obtenerTallasSugeridas(nuevaCat, nuevoGen);
     setTallasForm(base);
@@ -554,7 +1314,6 @@ export default function UrbanStreetAdminPanel() {
 
   const totalUnidadesNuevaPrenda = calcularStockTotalMatriz(matrizStockForm);
 
-  // Helpers para edición de un producto existente
   const cambiarCeldaMatrizProducto = (
     prodId: string,
     color: string,
@@ -660,6 +1419,62 @@ export default function UrbanStreetAdminPanel() {
     }
   };
 
+  const cargarFacturasDesdeSupabase = async (): Promise<FacturaAutomatica[]> => {
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return [];
+    try {
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/urban_street_facturas?select=*&order=consecutivo.desc`,
+        {
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          },
+        }
+      );
+      if (!res.ok) return [];
+      const filas = await res.json();
+      if (!Array.isArray(filas)) return [];
+      return filas.map((r) => {
+        const dc = r.datos_completos && typeof r.datos_completos === "object" ? r.datos_completos : {};
+        return {
+          consecutivo: r.consecutivo ?? dc.consecutivo ?? 0,
+          numero_factura: r.numero_factura || dc.numero_factura || "",
+          fecha_emision: r.fecha_emision || dc.fecha_emision || "",
+          cliente_nombre: r.cliente_nombre || dc.cliente_nombre || "",
+          cliente_whatsapp: r.cliente_whatsapp || dc.cliente_whatsapp || "",
+          cliente_correo: r.cliente_correo || dc.cliente_correo || "",
+          pais: r.pais || dc.pais || "Colombia",
+          departamento: r.departamento || dc.departamento || "Bogotá D.C.",
+          ciudad: r.ciudad || dc.ciudad || "Bogotá D.C.",
+          direccion_envio: r.direccion_envio || dc.direccion_envio || "",
+          tipo_entrega: r.tipo_entrega || dc.tipo_entrega || "Estándar Programado",
+          fecha_entrega_programada: r.fecha_entrega_programada || dc.fecha_entrega_programada || "",
+          tiempo_estimado_entrega: r.tiempo_estimado_entrega || dc.tiempo_estimado_entrega || "",
+          canal_venta: r.canal_venta || dc.canal_venta || "WEB",
+          vendedor_nombre: r.vendedor_nombre || dc.vendedor_nombre || "Tienda Web",
+          metodo_pago: r.metodo_pago || dc.metodo_pago || "",
+          comprobante_url: r.comprobante_url ?? dc.comprobante_url ?? null,
+          items: Array.isArray(r.items) ? r.items : Array.isArray(dc.items) ? dc.items : [],
+          detalle_items: r.detalle_items || dc.detalle_items || "",
+          subtotal_prendas_cop: Number(r.subtotal_prendas_cop ?? dc.subtotal_prendas_cop ?? 0),
+          descuento_aplicado_cop: Number(r.descuento_aplicado_cop ?? dc.descuento_aplicado_cop ?? 0),
+          valor_domicilio_cop: Number(r.valor_domicilio_cop ?? dc.valor_domicilio_cop ?? 0),
+          total_pagado_cop: Number(r.total_pagado_cop ?? dc.total_pagado_cop ?? 0),
+          estado_pago: r.estado_pago || dc.estado_pago || "PAGADO",
+          despachado: Boolean(r.despachado ?? dc.despachado),
+          estado_envio: r.estado_envio || dc.estado_envio || (r.despachado ? "DESPACHADO" : "POR_DESPACHAR"),
+          transportadora: r.transportadora ?? dc.transportadora ?? null,
+          numero_guia: r.numero_guia ?? dc.numero_guia ?? null,
+          es_combo_outfit: Boolean(r.es_combo_outfit ?? dc.es_combo_outfit),
+          motivo_anulacion: r.motivo_anulacion ?? dc.motivo_anulacion ?? null,
+          anulado_por: r.anulado_por ?? dc.anulado_por ?? null,
+        } as FacturaAutomatica;
+      });
+    } catch {
+      return [];
+    }
+  };
+
   const autenticarToken = async (token: string) => {
     const limpio = token.trim();
     if (!limpio) return;
@@ -721,13 +1536,48 @@ export default function UrbanStreetAdminPanel() {
     try {
       const headers = { "x-staff-token": token };
 
-      const [resPedidos, resMisVentas, resProdsPub] = await Promise.all([
+      const [resPedidos, resMisVentas, resProdsPub, facturasSupa, resDescPub] = await Promise.all([
         fetch(`${API_URL}/api/staff/pedidos`, { headers }),
         fetch(`${API_URL}/api/staff/mis-ventas`, { headers }),
         fetch(`${API_URL}/api/productos`),
+        cargarFacturasDesdeSupabase(),
+        fetch(`${API_URL}/api/regla-descuento`).catch(() => fetch(`${API_URL}/api/descuentos`)),
       ]);
 
-      if (resPedidos.ok) setPedidos(await resPedidos.json());
+      if (resDescPub && resDescPub.ok && !silencioso) {
+        setReglaDescuento(await resDescPub.json());
+      }
+
+      const pedidosRust: FacturaAutomatica[] = resPedidos.ok ? await resPedidos.json() : [];
+      const mapaPedidos = new Map<string, FacturaAutomatica>();
+      pedidosRust.forEach((f) => mapaPedidos.set(f.numero_factura, f));
+      // Priorizar campos logísticos y comprobantes actualizados en Supabase
+      facturasSupa.forEach((fSupa) => {
+        const previa = mapaPedidos.get(fSupa.numero_factura);
+        if (previa) {
+          mapaPedidos.set(fSupa.numero_factura, {
+            ...previa,
+            ...fSupa,
+            comprobante_url: fSupa.comprobante_url || previa.comprobante_url || null,
+            transportadora: fSupa.transportadora || previa.transportadora || null,
+            numero_guia: fSupa.numero_guia || previa.numero_guia || null,
+            estado_envio: fSupa.estado_envio || previa.estado_envio,
+            despachado: Boolean(fSupa.despachado || previa.despachado),
+            estado_pago:
+              fSupa.estado_pago === "ANULADA" || previa.estado_pago === "ANULADA"
+                ? "ANULADA"
+                : fSupa.estado_pago || previa.estado_pago,
+          });
+        } else {
+          mapaPedidos.set(fSupa.numero_factura, fSupa);
+        }
+      });
+
+      const pedidosFusionados = Array.from(mapaPedidos.values()).sort(
+        (a, b) => (b.consecutivo || 0) - (a.consecutivo || 0)
+      );
+      setPedidos(pedidosFusionados);
+
       if (resMisVentas.ok) setMisVentas(await resMisVentas.json());
       await cargarClientesCRM(token);
 
@@ -744,12 +1594,11 @@ export default function UrbanStreetAdminPanel() {
           params.set("periodo", periodoEfectivo);
         }
 
-        const [resDash, resProdsAdmin, resStaff, resCol, resDesc, resPost] = await Promise.all([
+        const [resDash, resProdsAdmin, resStaff, resCol, resPost] = await Promise.all([
           fetch(`${API_URL}/api/admin/dashboard?${params.toString()}`, { headers }),
           fetch(`${API_URL}/api/admin/productos`, { headers }),
           fetch(`${API_URL}/api/admin/vendedores`, { headers }),
           fetch(`${API_URL}/api/coleccion`).catch(() => fetch(`${API_URL}/api/nueva-coleccion`)),
-          fetch(`${API_URL}/api/regla-descuento`).catch(() => fetch(`${API_URL}/api/descuentos`)),
           fetch(`${API_URL}/api/admin/postulaciones`, { headers }),
         ]);
 
@@ -772,13 +1621,10 @@ export default function UrbanStreetAdminPanel() {
                 Array.isArray(p.colores) && p.colores.length > 0
                   ? p.colores
                   : ["Negro Carbón"];
+              const matrizOrigen = p.colores_stock || p.stock_por_color_talla;
               mapaStock[p.id] = { ...p.tallas_stock };
               mapaColores[p.id] = cols;
-              mapaMatriz[p.id] = construirMatrizInicial(
-                cols,
-                p.tallas_stock,
-                p.stock_por_color_talla
-              );
+              mapaMatriz[p.id] = construirMatrizInicial(cols, p.tallas_stock, matrizOrigen);
               mapaPrecios[p.id] = {
                 precio: String(p.precio),
                 oferta: p.precio_descuento ? String(p.precio_descuento) : "",
@@ -792,13 +1638,30 @@ export default function UrbanStreetAdminPanel() {
             setPreciosEditando(mapaPrecios);
           }
         }
-        if (resStaff.ok) setStaffLista(await resStaff.json());
+        if (resStaff.ok) {
+          const listaS: UsuarioStaff[] = await resStaff.json();
+          try {
+            const cargosGuardados = JSON.parse(
+              localStorage.getItem("urban_street_staff_cargos") || "{}"
+            );
+            setStaffLista(
+              listaS.map((u) => ({
+                ...u,
+                cargo:
+                  u.cargo ||
+                  cargosGuardados[u.id] ||
+                  (u.rol === "ADMIN" ? "Administrador General" : "Asesor Comercial"),
+              }))
+            );
+          } catch {
+            setStaffLista(listaS);
+          }
+        }
         if (resCol && resCol.ok && !silencioso) {
           const colData: NuevaColeccionConfig = await resCol.json();
           setColeccion(colData);
           setEtiquetasTexto(colData.etiquetas.join(", "));
         }
-        if (resDesc && resDesc.ok && !silencioso) setReglaDescuento(await resDesc.json());
         if (resPost.ok) setPostulaciones(await resPost.json());
       } else if (resProdsPub.ok) {
         const listaP: Producto[] = await resProdsPub.json();
@@ -819,6 +1682,8 @@ export default function UrbanStreetAdminPanel() {
     if (listaP.length > 0 && !selProdId) {
       const primero = listaP[0];
       setSelProdId(primero.id);
+      const primerColor = primero.colores?.[0] || "Negro Carbón";
+      setSelColor(primerColor);
       const primeraTalla = Object.keys(primero.tallas_stock)[0] || "M";
       setSelTalla(primeraTalla);
     }
@@ -849,11 +1714,11 @@ export default function UrbanStreetAdminPanel() {
 
       if (nuevasUrls.length > 0) {
         setProdImagenes((prev) => [...prev, ...nuevasUrls]);
-        mostrarAviso(
-          `✅ ${nuevasUrls.length} foto(s) guardada(s) permanentemente en la nube.`
-        );
+        mostrarAviso(`✅ ${nuevasUrls.length} foto(s) guardada(s) permanentemente en la nube.`);
       } else {
-        mostrarAviso("⚠️ No se pudieron subir las fotos. Verifica los permisos del bucket en Supabase.");
+        mostrarAviso(
+          "⚠️ No se pudieron subir las fotos. Verifica los permisos del bucket en Supabase."
+        );
       }
     } catch {
       mostrarAviso("⚠️ Error de red al subir las fotografías.");
@@ -936,22 +1801,32 @@ export default function UrbanStreetAdminPanel() {
           ultimas_unidades: prodUltimas,
           tallas_stock: tallasFinales,
           colores: coloresForm,
-          stock_por_color_talla: matrizStockForm,
+          colores_stock: matrizStockForm,
           imagen_url: fotoPortada,
           imagenes: prodImagenes,
         }),
       });
 
       if (res.ok) {
-        const creado = await res.json().catch(() => null);
+        const creado: Producto | null = await res.json().catch(() => null);
         if (creado?.id) {
-          await sincronizarExtrasProductoSupabase(
-            creado.id,
-            prodDescripcion.trim(),
-            prodImagenes,
-            coloresForm,
-            matrizStockForm
-          );
+          await sincronizarProductoSupabaseDirecto({
+            id: creado.id,
+            nombre: prodNombre,
+            descripcion: prodDescripcion.trim(),
+            categoria: prodCategoria,
+            genero: prodGenero,
+            precio: precioNum,
+            precio_descuento: precioDescNum,
+            es_drop_exclusivo: prodDrop,
+            activo: true,
+            ultimas_unidades: prodUltimas,
+            tallas_stock: tallasFinales,
+            colores: coloresForm,
+            colores_stock: matrizStockForm,
+            imagen_url: fotoPortada,
+            imagenes: prodImagenes,
+          });
         }
         mostrarAviso(
           `👑 Prenda "${prodNombre}" publicada (${totalUnidadesNuevaPrenda} unid. en ${coloresForm.length} color(es)).`
@@ -991,30 +1866,9 @@ export default function UrbanStreetAdminPanel() {
         body: JSON.stringify(payload),
       });
       if (res.ok) {
-        const prodActual = productos.find((x) => x.id === id);
-        if (
-          Array.isArray(payload.imagenes) ||
-          typeof payload.descripcion === "string" ||
-          Array.isArray(payload.colores) ||
-          payload.stock_por_color_talla
-        ) {
-          const imgs = Array.isArray(payload.imagenes)
-            ? (payload.imagenes as string[])
-            : prodActual
-            ? obtenerGaleriaProducto(prodActual)
-            : [];
-          const desc =
-            typeof payload.descripcion === "string"
-              ? payload.descripcion
-              : prodActual?.descripcion || "";
-          const cols = Array.isArray(payload.colores)
-            ? (payload.colores as string[])
-            : coloresEditando[id] || prodActual?.colores;
-          const matriz =
-            (payload.stock_por_color_talla as Record<string, Record<string, number>> | undefined) ||
-            matrizEditando[id] ||
-            prodActual?.stock_por_color_talla;
-          await sincronizarExtrasProductoSupabase(id, desc, imgs, cols, matriz);
+        const prodActualizado: Producto | null = await res.json().catch(() => null);
+        if (prodActualizado) {
+          await sincronizarProductoSupabaseDirecto(prodActualizado);
         }
         mostrarAviso(msgOk);
         await cargarTodo(tokenActivo, usuarioActual?.rol || "ADMIN");
@@ -1043,6 +1897,30 @@ export default function UrbanStreetAdminPanel() {
     }
   };
 
+  const guardarOActualizarClienteSupabase = async (cliente: ClienteFidelizacion) => {
+    if (SUPABASE_URL && SUPABASE_ANON_KEY) {
+      await fetch(`${SUPABASE_URL}/rest/v1/clientes?on_conflict=id`, {
+        method: "POST",
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+          "Content-Type": "application/json",
+          Prefer: "resolution=merge-duplicates,return=minimal",
+        },
+        body: JSON.stringify(cliente),
+      }).catch(() => null);
+    }
+
+    await fetch(`${API_URL}/api/staff/clientes`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-staff-token": tokenActivo,
+      },
+      body: JSON.stringify(cliente),
+    }).catch(() => null);
+  };
+
   const registrarClienteCRM = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cliNombre.trim() || !cliWhatsapp.trim()) return;
@@ -1069,27 +1947,7 @@ export default function UrbanStreetAdminPanel() {
     };
 
     try {
-      if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-        await fetch(`${SUPABASE_URL}/rest/v1/clientes`, {
-          method: "POST",
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-            "Content-Type": "application/json",
-            Prefer: "return=minimal",
-          },
-          body: JSON.stringify(nuevoCliente),
-        }).catch(() => null);
-      }
-
-      await fetch(`${API_URL}/api/staff/clientes`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-staff-token": tokenActivo,
-        },
-        body: JSON.stringify(nuevoCliente),
-      }).catch(() => null);
+      await guardarOActualizarClienteSupabase(nuevoCliente);
 
       const actualizada = [nuevoCliente, ...clientesLista];
       setClientesLista(actualizada);
@@ -1107,6 +1965,24 @@ export default function UrbanStreetAdminPanel() {
     }
   };
 
+  const guardarEdicionCliente = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clienteEditandoModal) return;
+    setGuardandoCliente(true);
+    try {
+      await guardarOActualizarClienteSupabase(clienteEditandoModal);
+      const actualizada = clientesLista.map((c) =>
+        c.id === clienteEditandoModal.id ? clienteEditandoModal : c
+      );
+      setClientesLista(actualizada);
+      localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
+      mostrarAviso(`✅ Datos de ${clienteEditandoModal.nombre} actualizados correctamente.`);
+      setClienteEditandoModal(null);
+    } finally {
+      setGuardandoCliente(false);
+    }
+  };
+
   const importarClientesDesdePedidos = async () => {
     const telefonosExistentes = new Set(clientesLista.map((c) => normalizarTelefono(c.whatsapp)));
     const nuevos: ClienteFidelizacion[] = [];
@@ -1119,8 +1995,10 @@ export default function UrbanStreetAdminPanel() {
           id: `CLI-${Date.now().toString().slice(-5)}${idx}`,
           nombre: f.cliente_nombre,
           whatsapp: f.cliente_whatsapp,
-          email: "",
+          email: f.cliente_correo || "",
           ciudad: f.ciudad || "Bogotá D.C.",
+          departamento: f.departamento || "Bogotá D.C.",
+          pais: f.pais || "Colombia",
           direccion: f.direccion_envio || "",
           talla_preferida: f.items?.[0]?.talla || "",
           notas: "Importado automáticamente desde historial de pedidos",
@@ -1156,6 +2034,8 @@ export default function UrbanStreetAdminPanel() {
 
   const crearUsuarioStaff = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cargoLimpio =
+      staffCargo.trim() || (staffRol === "ADMIN" ? "Administrador General" : "Asesor Comercial");
     try {
       const res = await fetch(`${API_URL}/api/admin/vendedores`, {
         method: "POST",
@@ -1165,13 +2045,25 @@ export default function UrbanStreetAdminPanel() {
         },
         body: JSON.stringify({
           nombre: staffNombre,
+          cargo: cargoLimpio,
           rol: staffRol,
           token_acceso: staffToken,
         }),
       });
       if (res.ok) {
-        mostrarAviso(`✅ Perfil ${staffRol} creado para ${staffNombre}.`);
+        const creado: UsuarioStaff | null = await res.json().catch(() => null);
+        if (creado?.id) {
+          try {
+            const cargos = JSON.parse(localStorage.getItem("urban_street_staff_cargos") || "{}");
+            cargos[creado.id] = cargoLimpio;
+            localStorage.setItem("urban_street_staff_cargos", JSON.stringify(cargos));
+          } catch {
+            // ignorar
+          }
+        }
+        mostrarAviso(`✅ Perfil "${cargoLimpio}" (${staffRol}) creado para ${staffNombre}.`);
         setStaffNombre("");
+        setStaffCargo("Asesor Comercial");
         setStaffToken("");
         await cargarTodo(tokenActivo, "ADMIN");
       } else {
@@ -1179,6 +2071,69 @@ export default function UrbanStreetAdminPanel() {
       }
     } catch {
       mostrarAviso("⚠️ Error de red al crear el usuario.");
+    }
+  };
+
+  const guardarAscensoOEdicionStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!staffEditandoModal) return;
+    const cargoFinal =
+      staffEditandoModal.cargo?.trim() ||
+      (staffEditandoModal.rol === "ADMIN" ? "Administrador" : "Asesor Comercial");
+
+    try {
+      const resPut = await fetch(`${API_URL}/api/admin/vendedores/${staffEditandoModal.id}`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          "x-staff-token": tokenActivo,
+        },
+        body: JSON.stringify({
+          id: staffEditandoModal.id,
+          nombre: staffEditandoModal.nombre,
+          cargo: cargoFinal,
+          rol: staffEditandoModal.rol,
+          token_acceso: staffEditandoModal.token_acceso,
+        }),
+      });
+
+      if (!resPut.ok) {
+        await fetch(`${API_URL}/api/admin/vendedores/${staffEditandoModal.id}`, {
+          method: "DELETE",
+          headers: { "x-staff-token": tokenActivo },
+        }).catch(() => null);
+
+        await fetch(`${API_URL}/api/admin/vendedores`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-staff-token": tokenActivo,
+          },
+          body: JSON.stringify({
+            id: staffEditandoModal.id,
+            nombre: staffEditandoModal.nombre,
+            cargo: cargoFinal,
+            rol: staffEditandoModal.rol,
+            token_acceso: staffEditandoModal.token_acceso,
+          }),
+        });
+      }
+
+      try {
+        const cargos = JSON.parse(localStorage.getItem("urban_street_staff_cargos") || "{}");
+        cargos[staffEditandoModal.id] = cargoFinal;
+        localStorage.setItem("urban_street_staff_cargos", JSON.stringify(cargos));
+      } catch {
+        // ignorar
+      }
+
+      mostrarAviso(
+        `🚀 Cargo y permisos actualizados para ${staffEditandoModal.nombre} (${cargoFinal} • ${staffEditandoModal.rol}). Su historial de ventas sigue intacto.`
+      );
+      setStaffEditandoModal(null);
+      await cargarTodo(tokenActivo, "ADMIN");
+    } catch {
+      mostrarAviso("⚠️ Error de red al actualizar el cargo del integrante.");
     }
   };
 
@@ -1205,14 +2160,110 @@ export default function UrbanStreetAdminPanel() {
         method: "PUT",
         headers: { "x-staff-token": tokenActivo },
       });
-      if (res.ok) {
-        mostrarAviso(`🚚 Pedido ${numFactura} marcado como DESPACHADO.`);
-        await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
+      const pedidoActual = pedidos.find((p) => p.numero_factura === numFactura);
+      const facBackend: FacturaAutomatica | null = res.ok ? await res.json().catch(() => null) : null;
+
+      const facActualizada: FacturaAutomatica | null = facBackend
+        ? {
+            ...pedidoActual,
+            ...facBackend,
+            despachado: true,
+            estado_envio: "DESPACHADO",
+          }
+        : pedidoActual
+        ? {
+            ...pedidoActual,
+            despachado: true,
+            estado_envio: "DESPACHADO",
+          }
+        : null;
+
+      if (facActualizada) {
+        await sincronizarFacturaSupabaseDirecto(facActualizada);
+        setPedidos((prev) =>
+          prev.map((p) => (p.numero_factura === numFactura ? facActualizada : p))
+        );
+        if (pedidoSeleccionadoModal?.numero_factura === numFactura) {
+          setPedidoSeleccionadoModal(facActualizada);
+        }
+        mostrarAviso(`📦 Pedido ${numFactura} marcado como DESPACHADO.`);
       } else {
-        mostrarAviso(`⚠️ ${await res.text()}`);
+        mostrarAviso(`⚠️ No se pudo actualizar el despacho del pedido ${numFactura}.`);
       }
     } catch {
       mostrarAviso("⚠️ Error de conexión al despachar el pedido.");
+    }
+  };
+
+  const guardarGuiaEnCaminoPedido = async (fac: FacturaAutomatica) => {
+    const guiaLimpia = guiaModalNumero.trim();
+    const transpLimpia = guiaModalTransportadora.trim() || "Transportadora";
+    if (!guiaLimpia) {
+      mostrarAviso("⚠️ Escribe el número de guía de la transportadora.");
+      return;
+    }
+
+    const facActualizada: FacturaAutomatica = {
+      ...fac,
+      despachado: true,
+      estado_envio: "EN_CAMINO",
+      transportadora: transpLimpia,
+      numero_guia: guiaLimpia,
+    };
+
+    // Notificar despacho al backend si aún no estaba despachado
+    if (!fac.despachado) {
+      await fetch(`${API_URL}/api/staff/despachar/${fac.numero_factura}`, {
+        method: "PUT",
+        headers: { "x-staff-token": tokenActivo },
+      }).catch(() => null);
+    }
+
+    const sync = await sincronizarFacturaSupabaseDirecto(facActualizada);
+    setPedidos((prev) =>
+      prev.map((p) => (p.numero_factura === fac.numero_factura ? facActualizada : p))
+    );
+    setPedidoSeleccionadoModal(facActualizada);
+
+    if (sync.ok) {
+      mostrarAviso(
+        `🚚 Pedido ${fac.numero_factura} actualizado a EN CAMINO (${transpLimpia} • Guía #${guiaLimpia}).`
+      );
+    } else {
+      mostrarAviso(`⚠️ Guardado en pantalla, revisa columna en Supabase: ${sync.error}`);
+    }
+  };
+
+  const adjuntarComprobanteAPedidoExistente = async (fac: FacturaAutomatica, file: File) => {
+    setSubiendoCompPedido(true);
+    try {
+      const subida = await subirArchivoStorage(file, "comprobantes", tokenActivo);
+      if (!subida) {
+        mostrarAviso("⚠️ No se pudo subir el comprobante a Supabase.");
+        return;
+      }
+
+      const facActualizada: FacturaAutomatica = {
+        ...fac,
+        comprobante_url: subida.url,
+        estado_pago: fac.estado_pago.includes("PENDIENTE") ? "PAGADO" : fac.estado_pago,
+      };
+
+      const sync = await sincronizarFacturaSupabaseDirecto(facActualizada);
+      setPedidos((prev) =>
+        prev.map((p) => (p.numero_factura === fac.numero_factura ? facActualizada : p))
+      );
+      if (pedidoSeleccionadoModal?.numero_factura === fac.numero_factura) {
+        setPedidoSeleccionadoModal(facActualizada);
+      }
+
+      if (sync.ok) {
+        mostrarAviso(`📎 Comprobante adjuntado a la factura ${fac.numero_factura} en Supabase.`);
+      } else {
+        mostrarAviso(`⚠️ Comprobante subido, pero revisa Supabase: ${sync.error}`);
+      }
+    } finally {
+      setSubiendoCompPedido(false);
     }
   };
 
@@ -1228,13 +2279,43 @@ export default function UrbanStreetAdminPanel() {
         },
         body: JSON.stringify({ motivo: motivoAnulacion }),
       });
-      if (res.ok) {
+
+      const pedidoActual = pedidos.find((p) => p.numero_factura === facturaAnularModal);
+      const facBackend: FacturaAutomatica | null = res.ok ? await res.json().catch(() => null) : null;
+
+      const facAnulada: FacturaAutomatica | null = facBackend
+        ? {
+            ...pedidoActual,
+            ...facBackend,
+            estado_pago: "ANULADA",
+            estado_envio: "ANULADA",
+            motivo_anulacion: motivoAnulacion,
+            anulado_por: usuarioActual?.nombre || "Staff",
+          }
+        : pedidoActual
+        ? {
+            ...pedidoActual,
+            estado_pago: "ANULADA",
+            estado_envio: "ANULADA",
+            motivo_anulacion: motivoAnulacion,
+            anulado_por: usuarioActual?.nombre || "Staff",
+          }
+        : null;
+
+      if (facAnulada) {
+        await sincronizarFacturaSupabaseDirecto(facAnulada);
+        setPedidos((prev) =>
+          prev.map((p) => (p.numero_factura === facturaAnularModal ? facAnulada : p))
+        );
+        if (pedidoSeleccionadoModal?.numero_factura === facturaAnularModal) {
+          setPedidoSeleccionadoModal(facAnulada);
+        }
         mostrarAviso(`❌ Factura ${facturaAnularModal} anulada y stock reintegrado.`);
         setFacturaAnularModal(null);
         setMotivoAnulacion("");
         await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
       } else {
-        mostrarAviso(`⚠️ ${await res.text()}`);
+        mostrarAviso(`⚠️ No se pudo anular la factura ${facturaAnularModal}.`);
       }
     } catch {
       mostrarAviso("⚠️ Error de conexión al anular la factura.");
@@ -1247,9 +2328,10 @@ export default function UrbanStreetAdminPanel() {
       const subida = await subirArchivoStorage(file, "comprobantes", tokenActivo);
       if (subida) {
         setVComprobanteUrl(subida.url);
-        mostrarAviso("📎 Comprobante cargado permanentemente.");
+        setVComprobanteNombre(file.name);
+        mostrarAviso(`📎 Archivo "${file.name}" guardado automáticamente en Supabase.`);
       } else {
-        mostrarAviso("⚠️ No se pudo cargar el comprobante.");
+        mostrarAviso("⚠️ No se pudo cargar el comprobante en Supabase.");
       }
     } catch {
       mostrarAviso("⚠️ Error de red al subir el comprobante.");
@@ -1260,17 +2342,63 @@ export default function UrbanStreetAdminPanel() {
 
   const agregarItemVentaAsistida = () => {
     if (!selProdId || !selTalla) return;
+    const prod = productos.find((x) => x.id === selProdId);
+    const colorEfectivo = selColor || prod?.colores?.[0] || "";
     setVentaItems((prev) => {
-      const idx = prev.findIndex((x) => x.producto_id === selProdId && x.talla === selTalla);
+      const idx = prev.findIndex(
+        (x) =>
+          x.producto_id === selProdId &&
+          x.talla === selTalla &&
+          (x.color || "") === colorEfectivo
+      );
       if (idx > -1) {
         const copia = [...prev];
         copia[idx] = { ...copia[idx], cantidad: copia[idx].cantidad + selCant };
         return copia;
       }
-      return [...prev, { producto_id: selProdId, talla: selTalla, cantidad: selCant }];
+      return [
+        ...prev,
+        { producto_id: selProdId, talla: selTalla, color: colorEfectivo, cantidad: selCant },
+      ];
     });
     setSelCant(1);
   };
+
+  // Cálculo en tiempo real del resumen de Venta WhatsApp (igual que interfaz cliente)
+  const subtotalPrendasVenta = ventaItems.reduce((acc, it) => {
+    const p = productos.find((x) => x.id === it.producto_id);
+    const precioUnit = p ? (p.precio_descuento ?? p.precio) : 0;
+    return acc + precioUnit * it.cantidad;
+  }, 0);
+
+  const totalPrendasVenta = ventaItems.reduce((acc, it) => acc + it.cantidad, 0);
+
+  const descuentoCalculadoVenta = (() => {
+    if (!reglaDescuento?.activa || subtotalPrendasVenta <= 0) return 0;
+    if (totalPrendasVenta < (reglaDescuento.cantidad_minima_prendas || 2)) return 0;
+    if (subtotalPrendasVenta < (reglaDescuento.monto_minimo_cop || 0)) return 0;
+    if (reglaDescuento.tipo_descuento === "PORCENTAJE") {
+      return Math.round((subtotalPrendasVenta * reglaDescuento.valor_descuento) / 100);
+    }
+    return Math.min(subtotalPrendasVenta, reglaDescuento.valor_descuento);
+  })();
+
+  const subtotalConDescuentoVenta = Math.max(0, subtotalPrendasVenta - descuentoCalculadoVenta);
+
+  const domicilioSugeridoVenta = calcularTarifaDomicilioEstimada(
+    vPais,
+    vCiudad,
+    vTipoEntrega,
+    subtotalConDescuentoVenta,
+    reglaDescuento
+  );
+
+  const domicilioFinalVenta =
+    vDomicilioManual.trim() !== ""
+      ? Math.max(0, parseInt(vDomicilioManual, 10) || 0)
+      : domicilioSugeridoVenta;
+
+  const totalFinalVenta = subtotalConDescuentoVenta + domicilioFinalVenta;
 
   const registrarVentaAsistida = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1278,6 +2406,24 @@ export default function UrbanStreetAdminPanel() {
       mostrarAviso("⚠️ Agrega al menos una prenda a la venta.");
       return;
     }
+
+    const itemsDetalladosLocales: ItemFactura[] = ventaItems.map((it) => {
+      const p = productos.find((x) => x.id === it.producto_id);
+      return {
+        producto_id: it.producto_id,
+        nombre: p?.nombre || "Prenda Urban Street",
+        categoria: p?.categoria || "Streetwear",
+        talla: it.talla,
+        color: it.color,
+        cantidad: it.cantidad,
+        precio_unitario: p ? (p.precio_descuento ?? p.precio) : 0,
+      };
+    });
+
+    const resumenDetalleLocal = itemsDetalladosLocales
+      .map((it) => `${it.nombre}${it.color ? ` (${it.color})` : ""} [${it.talla}] x${it.cantidad}`)
+      .join(" | ");
+
     try {
       const res = await fetch(`${API_URL}/api/orden`, {
         method: "POST",
@@ -1289,36 +2435,233 @@ export default function UrbanStreetAdminPanel() {
           items: ventaItems,
           cliente_nombre: vClienteNombre,
           cliente_whatsapp: vClienteWa,
+          cliente_correo: vClienteEmail,
           pais: vPais,
           departamento: vDepto,
           ciudad: vCiudad,
           direccion_envio: vDireccion,
           tipo_entrega: vTipoEntrega,
           fecha_entrega_programada: vFechaEntrega,
+          valor_domicilio_cop: domicilioFinalVenta,
           canal: "WHATSAPP_STAFF",
           metodo_pago: vMetodoPago,
           comprobante_url: vComprobanteUrl || null,
-          es_combo_outfit: ventaItems.reduce((a, b) => a + b.cantidad, 0) >= 2,
+          es_combo_outfit: totalPrendasVenta >= 2,
         }),
       });
 
-      if (res.ok) {
-        const fac: FacturaAutomatica = await res.json();
-        mostrarAviso(
-          `👑 Factura ${fac.numero_factura} generada por $${fac.total_pagado_cop.toLocaleString("es-CO")} COP.`
-        );
-        setVentaItems([]);
-        setVClienteNombre("");
-        setVClienteWa("");
-        setVDireccion("");
-        setVComprobanteUrl("");
-        await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
-      } else {
-        mostrarAviso(`⚠️ ${await res.text()}`);
+      const facBackend: Partial<FacturaAutomatica> = res.ok
+        ? await res.json().catch(() => ({}))
+        : {};
+
+      const maxConsecutivoActual = pedidos.reduce(
+        (max, p) => Math.max(max, Number(p.consecutivo) || 0),
+        1000
+      );
+      const nuevoConsecutivo =
+        Number(facBackend.consecutivo) > 0
+          ? Number(facBackend.consecutivo)
+          : maxConsecutivoActual + 1;
+
+      const numeroFacturaFinal =
+        facBackend.numero_factura && facBackend.numero_factura.trim() !== ""
+          ? facBackend.numero_factura.trim()
+          : `FAC-${String(nuevoConsecutivo).padStart(4, "0")}`;
+
+      const fechaEmisionFinal =
+        facBackend.fecha_emision && facBackend.fecha_emision.trim() !== ""
+          ? facBackend.fecha_emision
+          : new Date().toISOString().slice(0, 19).replace("T", " ");
+
+      const facCompleta: FacturaAutomatica = {
+        consecutivo: nuevoConsecutivo,
+        numero_factura: numeroFacturaFinal,
+        fecha_emision: fechaEmisionFinal,
+        cliente_nombre: vClienteNombre.trim(),
+        cliente_whatsapp: vClienteWa.trim(),
+        cliente_correo: vClienteEmail.trim() || facBackend.cliente_correo || "",
+        pais: vPais,
+        departamento: vDepto,
+        ciudad: vCiudad,
+        direccion_envio: vDireccion.trim(),
+        tipo_entrega: vTipoEntrega,
+        fecha_entrega_programada: vFechaEntrega,
+        tiempo_estimado_entrega:
+          facBackend.tiempo_estimado_entrega ||
+          (vCiudad.toLowerCase().includes("bogot") ? "1 a 2 días hábiles" : "2 a 4 días hábiles"),
+        canal_venta: "WHATSAPP_STAFF",
+        vendedor_nombre: usuarioActual?.nombre || facBackend.vendedor_nombre || "Staff",
+        metodo_pago: vMetodoPago,
+        comprobante_url: vComprobanteUrl || facBackend.comprobante_url || null,
+        items:
+          Array.isArray(facBackend.items) && facBackend.items.length > 0
+            ? facBackend.items
+            : itemsDetalladosLocales,
+        detalle_items: facBackend.detalle_items || resumenDetalleLocal,
+        subtotal_prendas_cop:
+          Number(facBackend.subtotal_prendas_cop) > 0
+            ? Number(facBackend.subtotal_prendas_cop)
+            : subtotalPrendasVenta,
+        descuento_aplicado_cop:
+          facBackend.descuento_aplicado_cop !== undefined
+            ? Number(facBackend.descuento_aplicado_cop)
+            : descuentoCalculadoVenta,
+        valor_domicilio_cop: domicilioFinalVenta,
+        total_pagado_cop: totalFinalVenta,
+        estado_pago:
+          facBackend.estado_pago ||
+          (vMetodoPago === "CONTRAENTREGA" ? "PENDIENTE_CONTRAENTREGA" : "PAGADO"),
+        despachado: false,
+        estado_envio: "POR_DESPACHAR",
+        transportadora: null,
+        numero_guia: null,
+        es_combo_outfit: totalPrendasVenta >= 2,
+        motivo_anulacion: null,
+        anulado_por: null,
+      };
+
+      const syncRes = await sincronizarFacturaSupabaseDirecto(facCompleta);
+
+      // Registrar o actualizar cliente automáticamente si no existía
+      const telNorm = normalizarTelefono(vClienteWa);
+      if (telNorm && !clientesLista.some((c) => normalizarTelefono(c.whatsapp) === telNorm)) {
+        const nuevoCli: ClienteFidelizacion = {
+          id: `CLI-${Date.now().toString().slice(-6)}`,
+          nombre: vClienteNombre.trim(),
+          whatsapp: vClienteWa.trim(),
+          email: vClienteEmail.trim(),
+          ciudad: vCiudad.trim() || "Bogotá D.C.",
+          departamento: vDepto.trim() || "Bogotá D.C.",
+          pais: vPais.trim() || "Colombia",
+          direccion: vDireccion.trim(),
+          talla_preferida: ventaItems[0]?.talla || "",
+          notas: "Registrado automáticamente al facturar venta WhatsApp",
+          registrado_por: usuarioActual?.nombre || "Staff",
+          fecha_registro: new Date().toISOString().slice(0, 10),
+        };
+        await guardarOActualizarClienteSupabase(nuevoCli);
       }
+
+      // Actualizar estado local inmediatamente
+      setPedidos((prev) => [
+        facCompleta,
+        ...prev.filter((p) => p.numero_factura !== facCompleta.numero_factura),
+      ]);
+
+      imprimirFacturaPDF(facCompleta, vClienteEmail);
+
+      if (syncRes.ok) {
+        mostrarAviso(
+          `👑 Factura ${facCompleta.numero_factura} guardada en Supabase por $${facCompleta.total_pagado_cop.toLocaleString("es-CO")} COP.`
+        );
+      } else {
+        mostrarAviso(
+          `⚠️ Factura ${facCompleta.numero_factura} emitida, pero revisa RLS/columnas en Supabase: ${syncRes.error}`
+        );
+      }
+
+      setVentaItems([]);
+      setBusquedaClienteVenta("");
+      setVClienteNombre("");
+      setVClienteWa("");
+      setVClienteEmail("");
+      setVDireccion("");
+      setVComprobanteUrl("");
+      setVComprobanteNombre("");
+      setVDomicilioManual("");
+      await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
     } catch {
       mostrarAviso("⚠️ Error de conexión al emitir la factura.");
     }
+  };
+
+  const descargarRegistroVentasCSV = () => {
+    if (pedidos.length === 0) {
+      mostrarAviso("⚠️ No hay ventas registradas para exportar.");
+      return;
+    }
+
+    const limpiarCelda = (val: unknown) =>
+      `"${String(val ?? "").replace(/"/g, '""').replace(/\r?\n/g, " ")}"`;
+
+    const encabezados = [
+      "Consecutivo",
+      "Numero Factura",
+      "Fecha Emision",
+      "Cliente Nombre",
+      "Cliente WhatsApp",
+      "Cliente Correo",
+      "Pais",
+      "Departamento",
+      "Ciudad",
+      "Direccion Envio",
+      "Tipo Entrega",
+      "Franja Entrega",
+      "Canal Venta",
+      "Asesor / Vendedor",
+      "Metodo Pago",
+      "Detalle Prendas",
+      "Subtotal Prendas COP",
+      "Descuento Aplicado COP",
+      "Valor Domicilio COP",
+      "Total Factura COP",
+      "Estado Pago",
+      "Estado Envio",
+      "Transportadora",
+      "Numero Guia",
+      "Es Combo Outfit",
+      "URL Comprobante",
+      "Motivo Anulacion",
+      "Anulado Por",
+    ];
+
+    const filas = pedidos.map((f) => {
+      const logistica = obtenerTextoEstadoLogistico(f).etiqueta;
+      return [
+        limpiarCelda(f.consecutivo),
+        limpiarCelda(f.numero_factura),
+        limpiarCelda(f.fecha_emision),
+        limpiarCelda(f.cliente_nombre),
+        limpiarCelda(f.cliente_whatsapp),
+        limpiarCelda(f.cliente_correo || ""),
+        limpiarCelda(f.pais),
+        limpiarCelda(f.departamento),
+        limpiarCelda(f.ciudad),
+        limpiarCelda(f.direccion_envio),
+        limpiarCelda(f.tipo_entrega),
+        limpiarCelda(f.fecha_entrega_programada),
+        limpiarCelda(f.canal_venta),
+        limpiarCelda(f.vendedor_nombre),
+        limpiarCelda(f.metodo_pago),
+        limpiarCelda(f.detalle_items),
+        limpiarCelda(Number(f.subtotal_prendas_cop || 0)),
+        limpiarCelda(Number(f.descuento_aplicado_cop || 0)),
+        limpiarCelda(Number(f.valor_domicilio_cop || 0)),
+        limpiarCelda(Number(f.total_pagado_cop || 0)),
+        limpiarCelda(f.estado_pago),
+        limpiarCelda(logistica),
+        limpiarCelda(f.transportadora || ""),
+        limpiarCelda(f.numero_guia || ""),
+        limpiarCelda(f.es_combo_outfit ? "SI" : "NO"),
+        limpiarCelda(f.comprobante_url ? resolverUrlMedia(f.comprobante_url) : ""),
+        limpiarCelda(f.motivo_anulacion || ""),
+        limpiarCelda(f.anulado_por || ""),
+      ];
+    });
+
+    const contenidoCsv =
+      "\uFEFF" + [encabezados.join(";"), ...filas.map((f) => f.join(";"))].join("\n");
+
+    const blob = new Blob([contenidoCsv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `Registro_Ventas_UrbanStreet_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    mostrarAviso(`📊 CSV de ventas descargado con ${pedidos.length} registro(s).`);
   };
 
   const subirMediaColeccion = async (file: File) => {
@@ -1448,12 +2791,201 @@ export default function UrbanStreetAdminPanel() {
 
   const esAdmin = usuarioActual.rol === "ADMIN";
   const productoSeleccionadoVenta = productos.find((p) => p.id === selProdId);
+  const coloresProdVenta = productoSeleccionadoVenta?.colores || [];
+  const matrizProdVenta =
+    productoSeleccionadoVenta?.colores_stock || productoSeleccionadoVenta?.stock_por_color_talla;
+  const tallasDisponiblesVenta =
+    selColor && matrizProdVenta?.[selColor]
+      ? matrizProdVenta[selColor]
+      : productoSeleccionadoVenta?.tallas_stock || {};
+
+  const departamentosDisponiblesVenta = Object.keys(UBICACIONES_DISPONIBLES[vPais] || {});
+  const ciudadesDisponiblesVenta =
+    UBICACIONES_DISPONIBLES[vPais]?.[vDepto] ||
+    (departamentosDisponiblesVenta[0]
+      ? UBICACIONES_DISPONIBLES[vPais][departamentosDisponiblesVenta[0]]
+      : ["Bogotá D.C."]);
+
+  const clientesSugeridosVenta = clientesLista.filter((c) => {
+    const q = busquedaClienteVenta.trim().toLowerCase();
+    if (!q) return true;
+    const digitosQ = q.replace(/\D/g, "");
+    return (
+      c.nombre.toLowerCase().includes(q) ||
+      c.whatsapp.toLowerCase().includes(q) ||
+      (digitosQ.length > 0 && c.whatsapp.replace(/\D/g, "").includes(digitosQ)) ||
+      (c.email || "").toLowerCase().includes(q)
+    );
+  });
+
+  // =========================================================================
+  // CÁLCULO DINÁMICO DEL DASHBOARD SEGÚN FILTRO DE FECHAS / PERÍODO
+  // =========================================================================
+  const hoyISO = new Date().toISOString().slice(0, 10);
+  const facturasFiltradasDash = pedidos.filter((f) => {
+    const fISO = extraerFechaISO(f.fecha_emision);
+    if (!fISO) return periodoDash === "todo" && !fechaIniDash && !fechaFinDash;
+
+    if (fechaIniDash || fechaFinDash) {
+      if (fechaIniDash && fISO < fechaIniDash) return false;
+      if (fechaFinDash && fISO > fechaFinDash) return false;
+      return true;
+    }
+
+    if (periodoDash === "todo") return true;
+    if (periodoDash === "dia") return fISO === hoyISO;
+
+    const fechaObj = new Date(`${fISO}T00:00:00`);
+    const hoyObj = new Date(`${hoyISO}T00:00:00`);
+    const diffDias = Math.floor((hoyObj.getTime() - fechaObj.getTime()) / (1000 * 60 * 60 * 24));
+
+    if (periodoDash === "semana") return diffDias >= 0 && diffDias <= 7;
+    if (periodoDash === "mes") return diffDias >= 0 && diffDias <= 30;
+    if (periodoDash === "anual") return fISO.slice(0, 4) === hoyISO.slice(0, 4);
+    return true;
+  });
+
+  const facturasAnuladasDash = facturasFiltradasDash.filter((f) => f.estado_pago === "ANULADA");
+  const facturasValidasDash = facturasFiltradasDash.filter((f) => f.estado_pago !== "ANULADA");
+
+  const facturasPagadasDash = facturasValidasDash.filter(
+    (f) => !f.estado_pago.toUpperCase().includes("PENDIENTE")
+  );
+  const facturasPendientesDash = facturasValidasDash.filter((f) =>
+    f.estado_pago.toUpperCase().includes("PENDIENTE")
+  );
+
+  // Total de ventas (todas las ventas válidas en el filtro)
+  const totalVentasCopDash = facturasValidasDash.reduce(
+    (acc, f) => acc + Number(f.total_pagado_cop || 0),
+    0
+  );
+  const ingresosConfirmadosDash = facturasPagadasDash.reduce(
+    (acc, f) => acc + Number(f.total_pagado_cop || 0),
+    0
+  );
+  const ingresosPendientesDash = facturasPendientesDash.reduce(
+    (acc, f) => acc + Number(f.total_pagado_cop || 0),
+    0
+  );
+
+  // Ventas que incluyeron cobro de domicilio
+  const ventasConDomicilioDash = facturasValidasDash.filter(
+    (f) => Number(f.valor_domicilio_cop || 0) > 0
+  );
+  const totalVentaConDomicilioDash = ventasConDomicilioDash.reduce(
+    (acc, f) => acc + Number(f.total_pagado_cop || 0),
+    0
+  );
+
+  // Ingresos solo tarifa domicilio vs neto prendas
+  const ingresosDomiciliosDash = facturasValidasDash.reduce(
+    (acc, f) => acc + Number(f.valor_domicilio_cop || 0),
+    0
+  );
+  const ingresosSoloPrendasDash = Math.max(0, totalVentasCopDash - ingresosDomiciliosDash);
+
+  // Facturas anuladas (cantidad y valor)
+  const totalAnuladoCopDash = facturasAnuladasDash.reduce(
+    (acc, f) => acc + Number(f.total_pagado_cop || 0),
+    0
+  );
+
+  const ticketPromedioDash =
+    facturasValidasDash.length > 0
+      ? Math.round(totalVentasCopDash / facturasValidasDash.length)
+      : 0;
+
+  // Agregaciones dinámicas: Prendas más vendidas, Ventas por asesor, Tallas más solicitadas, Ciudades
+  const mapaAsesores = new Map<string, MetricaItem>();
+  const mapaPrendas = new Map<string, MetricaItem>();
+  const mapaTallas = new Map<string, MetricaItem>();
+  const mapaCiudades = new Map<string, MetricaItem>();
+  let totalPrendasVendidasDash = 0;
+
+  facturasValidasDash.forEach((f) => {
+    const asesor = f.vendedor_nombre || f.canal_venta || "Tienda Web";
+    const prevAsesor = mapaAsesores.get(asesor) || { etiqueta: asesor, cantidad: 0, ingresos_cop: 0 };
+    prevAsesor.cantidad += 1;
+    prevAsesor.ingresos_cop += Number(f.total_pagado_cop || 0);
+    mapaAsesores.set(asesor, prevAsesor);
+
+    const ciudad = f.ciudad || "Bogotá D.C.";
+    const prevCiudad = mapaCiudades.get(ciudad) || { etiqueta: ciudad, cantidad: 0, ingresos_cop: 0 };
+    prevCiudad.cantidad += 1;
+    prevCiudad.ingresos_cop += Number(f.total_pagado_cop || 0);
+    mapaCiudades.set(ciudad, prevCiudad);
+
+    if (Array.isArray(f.items) && f.items.length > 0) {
+      f.items.forEach((it) => {
+        const cant = Number(it.cantidad || 1);
+        const montoItem = Number(it.precio_unitario || 0) * cant;
+        totalPrendasVendidasDash += cant;
+
+        const nombrePrenda = it.nombre || "Prenda Urban Street";
+        const prevPrenda = mapaPrendas.get(nombrePrenda) || {
+          etiqueta: nombrePrenda,
+          cantidad: 0,
+          ingresos_cop: 0,
+        };
+        prevPrenda.cantidad += cant;
+        prevPrenda.ingresos_cop += montoItem;
+        mapaPrendas.set(nombrePrenda, prevPrenda);
+
+        const talla = (it.talla || "ÚNICA").toUpperCase();
+        const prevTalla = mapaTallas.get(talla) || { etiqueta: talla, cantidad: 0, ingresos_cop: 0 };
+        prevTalla.cantidad += cant;
+        prevTalla.ingresos_cop += montoItem;
+        mapaTallas.set(talla, prevTalla);
+      });
+    } else if (f.detalle_items) {
+      totalPrendasVendidasDash += 1;
+      const prevPrenda = mapaPrendas.get(f.detalle_items) || {
+        etiqueta: f.detalle_items,
+        cantidad: 0,
+        ingresos_cop: 0,
+      };
+      prevPrenda.cantidad += 1;
+      prevPrenda.ingresos_cop += Number(f.subtotal_prendas_cop || f.total_pagado_cop || 0);
+      mapaPrendas.set(f.detalle_items, prevPrenda);
+    }
+  });
+
+  const ordenarMetrica = (mapa: Map<string, MetricaItem>) =>
+    Array.from(mapa.values()).sort(
+      (a, b) => b.cantidad - a.cantidad || b.ingresos_cop - a.ingresos_cop
+    );
+
+  const porVendedorDash = ordenarMetrica(mapaAsesores);
+  const prendasTopDash = ordenarMetrica(mapaPrendas);
+  const tallasTopDash = ordenarMetrica(mapaTallas);
+  const ciudadesTopDash = ordenarMetrica(mapaCiudades);
+
+  const textoRangoDash =
+    fechaIniDash || fechaFinDash
+      ? `Del ${fechaIniDash || "inicio"} al ${fechaFinDash || "hoy"}`
+      : periodoDash === "dia"
+      ? `Hoy (${hoyISO})`
+      : periodoDash === "semana"
+      ? "Últimos 7 días"
+      : periodoDash === "mes"
+      ? "Últimos 30 días"
+      : periodoDash === "anual"
+      ? `Año ${hoyISO.slice(0, 4)}`
+      : dashboard?.rango_aplicado || "Histórico Completo";
 
   const pedidosFiltrados = pedidos.filter((f) => {
+    const esEnCamino = f.estado_envio === "EN_CAMINO" || Boolean(f.numero_guia);
     const matchEstado =
       filtroPedidos === "TODOS" ||
-      (filtroPedidos === "PENDIENTE_DESPACHO" && !f.despachado && f.estado_pago !== "ANULADA") ||
-      (filtroPedidos === "DESPACHADOS" && f.despachado) ||
+      (filtroPedidos === "PENDIENTE_DESPACHO" &&
+        !f.despachado &&
+        !esEnCamino &&
+        f.estado_pago !== "ANULADA") ||
+      (filtroPedidos === "EN_CAMINO" && esEnCamino && f.estado_pago !== "ANULADA") ||
+      (filtroPedidos === "DESPACHADOS" &&
+        (f.despachado || f.estado_envio === "DESPACHADO") &&
+        f.estado_pago !== "ANULADA") ||
       (filtroPedidos === "ANULADOS" && f.estado_pago === "ANULADA");
     const q = busquedaPedido.toLowerCase();
     const matchTexto =
@@ -1461,7 +2993,8 @@ export default function UrbanStreetAdminPanel() {
       f.numero_factura.toLowerCase().includes(q) ||
       f.cliente_nombre.toLowerCase().includes(q) ||
       f.cliente_whatsapp.includes(q) ||
-      f.ciudad.toLowerCase().includes(q);
+      f.ciudad.toLowerCase().includes(q) ||
+      (f.numero_guia || "").toLowerCase().includes(q);
     return matchEstado && matchTexto;
   });
 
@@ -1590,15 +3123,15 @@ export default function UrbanStreetAdminPanel() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-8">
-        {/* DASHBOARD ADMIN */}
-        {tabActiva === "dashboard" && esAdmin && dashboard && (
+        {/* DASHBOARD ADMIN MEJORADO Y DINÁMICO POR FECHAS */}
+        {tabActiva === "dashboard" && esAdmin && (
           <div className="space-y-6">
             <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-4 sm:p-5 flex flex-wrap items-end justify-between gap-4">
               <div className="space-y-1">
                 <span className="text-[10px] font-black uppercase tracking-widest text-purple-400">
                   Reporte Financiero y Operativo
                 </span>
-                <h2 className="text-xl font-black uppercase">{dashboard.rango_aplicado}</h2>
+                <h2 className="text-xl font-black uppercase">{textoRangoDash}</h2>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1618,7 +3151,7 @@ export default function UrbanStreetAdminPanel() {
                       cargarTodo(tokenActivo, "ADMIN", p.id, "", "");
                     }}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold uppercase ${
-                      periodoDash === p.id && !fechaIniDash
+                      periodoDash === p.id && !fechaIniDash && !fechaFinDash
                         ? "bg-purple-600 text-white"
                         : "bg-zinc-900 text-zinc-400 border border-zinc-800"
                     }`}
@@ -1646,56 +3179,130 @@ export default function UrbanStreetAdminPanel() {
                 >
                   Filtrar
                 </button>
+                <button
+                  type="button"
+                  onClick={descargarRegistroVentasCSV}
+                  className="bg-sky-600/20 hover:bg-sky-600 border border-sky-500/40 text-sky-300 hover:text-white text-xs font-extrabold uppercase px-3 py-1.5 rounded-lg transition"
+                >
+                  📊 CSV Ventas
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    imprimirReporteDashboardPDF({
+                      rangoAplicado: textoRangoDash,
+                      totalVentasCop: totalVentasCopDash,
+                      ingresosConfirmados: ingresosConfirmadosDash,
+                      ingresosPendientes: ingresosPendientesDash,
+                      totalVentaConDomicilio: totalVentaConDomicilioDash,
+                      cantVentasConDomicilio: ventasConDomicilioDash.length,
+                      ingresosDomicilios: ingresosDomiciliosDash,
+                      ingresosSoloPrendas: ingresosSoloPrendasDash,
+                      facturasPagadas: facturasPagadasDash.length,
+                      facturasPendientes: facturasPendientesDash.length,
+                      cantidadVentasValidas: facturasValidasDash.length,
+                      facturasAnuladas: facturasAnuladasDash.length,
+                      totalAnuladoCop: totalAnuladoCopDash,
+                      ticketPromedio: ticketPromedioDash,
+                      prendasVendidas: totalPrendasVendidasDash,
+                      porVendedor: porVendedorDash,
+                      prendasTop: prendasTopDash,
+                      tallasTop: tallasTopDash,
+                      ciudadesTop: ciudadesTopDash,
+                    })
+                  }
+                  className="bg-emerald-600/20 hover:bg-emerald-600 border border-emerald-500/40 text-emerald-300 hover:text-white text-xs font-extrabold uppercase px-3 py-1.5 rounded-lg transition"
+                >
+                  📄 Descargar PDF
+                </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-5">
+            {/* BLOQUE INGRESOS DISCRIMINADOS */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="bg-[#121216] border border-purple-500/50 rounded-2xl p-5">
                 <span className="text-[11px] font-bold text-zinc-400 uppercase">
-                  Ingresos Confirmados
+                  Total de Ventas
                 </span>
                 <p className="text-2xl sm:text-3xl font-black text-purple-400 mt-1">
-                  ${dashboard.total_ingresos_cop.toLocaleString("es-CO")}
+                  ${totalVentasCopDash.toLocaleString("es-CO")}
                 </p>
-                <span className="text-[11px] text-emerald-400 font-bold">
-                  {dashboard.facturas_pagadas} facturas cerradas
+                <span className="text-[11px] text-emerald-400 font-bold block mt-0.5">
+                  Confirmado: ${ingresosConfirmadosDash.toLocaleString("es-CO")} • Pendiente: $
+                  {ingresosPendientesDash.toLocaleString("es-CO")}
+                </span>
+              </div>
+
+              <div className="bg-[#121216] border border-emerald-500/40 rounded-2xl p-5">
+                <span className="text-[11px] font-bold text-zinc-400 uppercase">
+                  Total Venta con Domicilio
+                </span>
+                <p className="text-2xl sm:text-3xl font-black text-emerald-400 mt-1">
+                  ${totalVentaConDomicilioDash.toLocaleString("es-CO")}
+                </p>
+                <span className="text-[11px] text-zinc-400 block mt-0.5">
+                  {ventasConDomicilioDash.length} pedido(s) con envío • Neto solo prendas: $
+                  {ingresosSoloPrendasDash.toLocaleString("es-CO")}
+                </span>
+              </div>
+
+              <div className="bg-[#121216] border border-sky-500/40 rounded-2xl p-5">
+                <span className="text-[11px] font-bold text-zinc-400 uppercase">
+                  Ingresos Solo Domicilio
+                </span>
+                <p className="text-2xl sm:text-3xl font-black text-sky-400 mt-1">
+                  ${ingresosDomiciliosDash.toLocaleString("es-CO")}
+                </p>
+                <span className="text-[11px] text-zinc-400 block mt-0.5">
+                  Recaudo exclusivo por tarifas de envío
+                </span>
+              </div>
+            </div>
+
+            {/* BLOQUE CANTIDAD DE VENTAS, TICKET Y FACTURAS ANULADAS */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
+                <span className="text-[11px] font-bold text-zinc-400 uppercase">
+                  Cantidad de Ventas
+                </span>
+                <p className="text-2xl sm:text-3xl font-black text-white mt-1">
+                  {facturasValidasDash.length}
+                </p>
+                <span className="text-[11px] text-zinc-400 block mt-0.5">
+                  {facturasPagadasDash.length} pagadas • {facturasPendientesDash.length} pendientes •{" "}
+                  {totalPrendasVendidasDash} prendas
                 </span>
               </div>
 
               <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
                 <span className="text-[11px] font-bold text-zinc-400 uppercase">Ticket Promedio</span>
-                <p className="text-2xl sm:text-3xl font-black text-white mt-1">
-                  ${dashboard.ticket_promedio_cop.toLocaleString("es-CO")}
+                <p className="text-2xl sm:text-3xl font-black text-amber-400 mt-1">
+                  ${ticketPromedioDash.toLocaleString("es-CO")}
                 </p>
-                <span className="text-[11px] text-zinc-400">
-                  {dashboard.prendas_vendidas} prendas vendidas
+                <span className="text-[11px] text-zinc-400 block mt-0.5">
+                  Promedio por factura válida en el período
                 </span>
               </div>
 
-              <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
-                <span className="text-[11px] font-bold text-zinc-400 uppercase">Pendientes Pago</span>
-                <p className="text-2xl sm:text-3xl font-black text-amber-400 mt-1">
-                  {dashboard.facturas_pendientes}
-                </p>
-                <span className="text-[11px] text-zinc-400">En validación Wompi</span>
-              </div>
-
-              <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-5">
-                <span className="text-[11px] font-bold text-zinc-400 uppercase">Anuladas</span>
+              <div className="bg-[#121216] border border-rose-500/40 rounded-2xl p-5">
+                <span className="text-[11px] font-bold text-zinc-400 uppercase">
+                  Facturas Anuladas
+                </span>
                 <p className="text-2xl sm:text-3xl font-black text-rose-400 mt-1">
-                  {dashboard.facturas_anuladas}
+                  {facturasAnuladasDash.length}
                 </p>
-                <span className="text-[11px] text-zinc-400">
-                  ${dashboard.total_anulado_cop.toLocaleString("es-CO")} COP
+                <span className="text-[11px] text-rose-300 font-bold block mt-0.5">
+                  Valor anulado: ${totalAnuladoCopDash.toLocaleString("es-CO")} COP
                 </span>
               </div>
             </div>
 
+            {/* RANKINGS DINÁMICOS */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
               {[
-                { titulo: "🏆 Ventas por Asesor / Canal", items: dashboard.por_vendedor },
-                { titulo: "🔥 Prendas Más Vendidas", items: dashboard.prendas_top },
-                { titulo: "📏 Tallas Más Pedidas", items: dashboard.tallas_top },
+                { titulo: "🏆 Ventas por Asesor", items: porVendedorDash },
+                { titulo: "🔥 Prendas Más Vendidas", items: prendasTopDash },
+                { titulo: "📏 Tallas Más Solicitadas", items: tallasTopDash },
               ].map((bloque) => (
                 <div
                   key={bloque.titulo}
@@ -1705,7 +3312,7 @@ export default function UrbanStreetAdminPanel() {
                   {bloque.items.length === 0 ? (
                     <p className="text-zinc-500">Sin datos en este período.</p>
                   ) : (
-                    bloque.items.slice(0, 6).map((it) => (
+                    bloque.items.slice(0, 8).map((it) => (
                       <div
                         key={it.etiqueta}
                         className="flex justify-between border-b border-zinc-800/80 pb-1.5"
@@ -1725,34 +3332,49 @@ export default function UrbanStreetAdminPanel() {
           </div>
         )}
 
-        {/* PEDIDOS */}
+        {/* PEDIDOS CON MODAL FLOTANTE, GUÍA TRANSPORTADORA, COMPROBANTE, PDF Y CSV DE VENTAS */}
         {tabActiva === "pedidos" && (
           <div className="space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap gap-2">
-                {(["TODOS", "PENDIENTE_DESPACHO", "DESPACHADOS", "ANULADOS"] as const).map(
-                  (est) => (
-                    <button
-                      key={est}
-                      onClick={() => setFiltroPedidos(est)}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-extrabold uppercase ${
-                        filtroPedidos === est
-                          ? "bg-purple-600 text-white"
-                          : "bg-zinc-900 text-zinc-400 border border-zinc-800"
-                      }`}
-                    >
-                      {est.replace("_", " ")}
-                    </button>
-                  )
-                )}
+                {(
+                  ["TODOS", "PENDIENTE_DESPACHO", "EN_CAMINO", "DESPACHADOS", "ANULADOS"] as const
+                ).map((est) => (
+                  <button
+                    key={est}
+                    onClick={() => setFiltroPedidos(est)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-extrabold uppercase ${
+                      filtroPedidos === est
+                        ? "bg-purple-600 text-white"
+                        : "bg-zinc-900 text-zinc-400 border border-zinc-800"
+                    }`}
+                  >
+                    {est.replace("_", " ")}
+                  </button>
+                ))}
               </div>
-              <input
-                placeholder="🔍 Buscar factura, cliente, WhatsApp o ciudad..."
-                value={busquedaPedido}
-                onChange={(e) => setBusquedaPedido(e.target.value)}
-                className="w-full sm:w-80 bg-zinc-900 border border-zinc-700 rounded-xl px-3.5 py-2 text-xs"
-              />
+
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <input
+                  placeholder="🔍 Buscar factura, cliente, guía, WhatsApp o ciudad..."
+                  value={busquedaPedido}
+                  onChange={(e) => setBusquedaPedido(e.target.value)}
+                  className="w-full sm:w-72 bg-zinc-900 border border-zinc-700 rounded-xl px-3.5 py-2 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={descargarRegistroVentasCSV}
+                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold uppercase px-3.5 py-2 rounded-xl text-xs transition shrink-0"
+                >
+                  📊 Exportar CSV Ventas ({pedidos.length})
+                </button>
+              </div>
             </div>
+
+            <p className="text-[11px] text-zinc-400">
+              💡 Haz clic en cualquier pedido para abrir el modal flotante con detalles, cargar
+              comprobante de pago, asignar guía de transportadora o descargar la factura en PDF.
+            </p>
 
             <div className="space-y-3">
               {pedidosFiltrados.length === 0 ? (
@@ -1760,109 +3382,169 @@ export default function UrbanStreetAdminPanel() {
                   No hay pedidos que coincidan con el filtro actual.
                 </div>
               ) : (
-                pedidosFiltrados.map((f) => (
-                  <div
-                    key={f.numero_factura}
-                    className="bg-[#121216] border border-zinc-800 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="bg-purple-600 text-white font-black px-2.5 py-0.5 rounded">
-                          {f.numero_factura}
-                        </span>
-                        <span className="text-zinc-400">{f.fecha_emision}</span>
-                        <span
-                          className={`font-black px-2 py-0.5 rounded ${
-                            f.estado_pago === "ANULADA"
-                              ? "bg-rose-600/30 text-rose-300"
-                              : f.estado_pago.includes("PENDIENTE")
-                              ? "bg-amber-500/20 text-amber-300"
-                              : "bg-emerald-600/20 text-emerald-300"
-                          }`}
-                        >
-                          {f.estado_pago}
-                        </span>
-                        <span
-                          className={`font-black px-2 py-0.5 rounded ${
-                            f.despachado
-                              ? "bg-sky-600/20 text-sky-300"
-                              : "bg-zinc-800 text-zinc-300"
-                          }`}
-                        >
-                          {f.despachado ? "🚚 DESPACHADO" : "📦 POR DESPACHAR"}
-                        </span>
-                      </div>
+                pedidosFiltrados.map((f) => {
+                  const cliMatch = clientesLista.find(
+                    (c) => normalizarTelefono(c.whatsapp) === normalizarTelefono(f.cliente_whatsapp)
+                  );
+                  const estadoLog = obtenerTextoEstadoLogistico(f);
 
-                      <p className="text-sm font-bold">
-                        {f.cliente_nombre} •{" "}
-                        <a
-                          href={`https://wa.me/57${f.cliente_whatsapp.replace(/\D/g, "")}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-emerald-400 underline"
-                        >
-                          {f.cliente_whatsapp}
-                        </a>
-                      </p>
-                      <p className="text-zinc-400">
-                        📍 {f.direccion_envio} — <strong>{f.ciudad}</strong> ({f.tipo_entrega})
-                      </p>
-                      <p className="text-zinc-200 font-semibold">🛍️ {f.detalle_items}</p>
-                      <p className="text-zinc-500">
-                        Asesor: <strong className="text-zinc-300">{f.vendedor_nombre}</strong> •
-                        Canal: {f.canal_venta}
-                      </p>
-                      {f.motivo_anulacion && (
-                        <p className="text-rose-400 font-bold">
-                          Motivo anulación ({f.anulado_por}): {f.motivo_anulacion}
-                        </p>
-                      )}
-                    </div>
+                  return (
+                    <div
+                      key={f.numero_factura}
+                      onClick={() => abrirModalPedido(f)}
+                      className="cursor-pointer bg-[#121216] hover:bg-[#17171d] border border-zinc-800 hover:border-purple-500/50 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs transition"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="bg-purple-600 text-white font-black px-2.5 py-0.5 rounded">
+                            {f.numero_factura}
+                          </span>
+                          <span className="text-zinc-400">{f.fecha_emision}</span>
+                          <span
+                            className={`font-black px-2 py-0.5 rounded ${
+                              f.estado_pago === "ANULADA"
+                                ? "bg-rose-600/30 text-rose-300"
+                                : f.estado_pago.includes("PENDIENTE")
+                                ? "bg-amber-500/20 text-amber-300"
+                                : "bg-emerald-600/20 text-emerald-300"
+                            }`}
+                          >
+                            {f.estado_pago}
+                          </span>
+                          <span className={`font-black px-2 py-0.5 rounded ${estadoLog.clase}`}>
+                            {estadoLog.etiqueta}
+                          </span>
+                          {f.numero_guia && (
+                            <span className="bg-zinc-900 border border-amber-500/40 text-amber-200 font-mono px-2 py-0.5 rounded">
+                              Guía: {f.numero_guia}
+                            </span>
+                          )}
+                        </div>
 
-                    <div className="flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end justify-between gap-3 shrink-0">
-                      <div className="lg:text-right">
-                        <span className="text-lg font-black text-purple-400 block">
-                          ${f.total_pagado_cop.toLocaleString("es-CO")} COP
-                        </span>
-                        {f.comprobante_url && (
+                        <p className="text-sm font-bold">
+                          {f.cliente_nombre} •{" "}
                           <a
-                            href={resolverUrlMedia(f.comprobante_url)}
+                            href={`https://wa.me/57${f.cliente_whatsapp.replace(/\D/g, "")}`}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-[11px] text-sky-400 underline font-bold"
+                            onClick={(e) => e.stopPropagation()}
+                            className="text-emerald-400 underline"
                           >
-                            📎 Ver Comprobante Adjunto
+                            {f.cliente_whatsapp}
                           </a>
+                        </p>
+                        <p className="text-zinc-400">
+                          📍 {f.direccion_envio} — <strong>{f.ciudad}</strong> ({f.tipo_entrega})
+                        </p>
+                        <p className="text-zinc-200 font-semibold">🛍️ {f.detalle_items}</p>
+                        <p className="text-zinc-400">
+                          Prendas: ${Number(f.subtotal_prendas_cop || 0).toLocaleString("es-CO")} •
+                          Domicilio:{" "}
+                          <strong
+                            className={
+                              Number(f.valor_domicilio_cop || 0) === 0
+                                ? "text-emerald-400"
+                                : "text-zinc-200"
+                            }
+                          >
+                            {Number(f.valor_domicilio_cop || 0) === 0
+                              ? "GRATIS"
+                              : `$${Number(f.valor_domicilio_cop).toLocaleString("es-CO")}`}
+                          </strong>
+                        </p>
+                        <p className="text-zinc-500">
+                          Asesor: <strong className="text-zinc-300">{f.vendedor_nombre}</strong> •
+                          Canal: {f.canal_venta}
+                        </p>
+                        {f.motivo_anulacion && (
+                          <p className="text-rose-400 font-bold">
+                            Motivo anulación ({f.anulado_por}): {f.motivo_anulacion}
+                          </p>
                         )}
                       </div>
 
-                      {f.estado_pago !== "ANULADA" && (
-                        <div className="flex gap-2">
-                          {!f.despachado && (
-                            <button
-                              onClick={() => despacharPedido(f.numero_factura)}
-                              className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold uppercase px-3 py-2 rounded-lg"
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex flex-col sm:flex-row lg:flex-col items-start sm:items-center lg:items-end justify-between gap-3 shrink-0"
+                      >
+                        <div className="lg:text-right space-y-1">
+                          <span className="text-lg font-black text-purple-400 block">
+                            ${f.total_pagado_cop.toLocaleString("es-CO")} COP
+                          </span>
+                          {f.comprobante_url ? (
+                            <a
+                              href={resolverUrlMedia(f.comprobante_url)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-[11px] text-sky-400 underline font-bold block"
                             >
-                              ✓ Despachar
-                            </button>
+                              📎 Ver Comprobante Adjunto
+                            </a>
+                          ) : (
+                            <label className="cursor-pointer text-[11px] text-amber-300 hover:text-amber-200 underline font-bold block">
+                              + Adjuntar Comprobante
+                              <input
+                                type="file"
+                                accept="*/*"
+                                disabled={subiendoCompPedido}
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (file) adjuntarComprobanteAPedidoExistente(f, file);
+                                }}
+                                className="hidden"
+                              />
+                            </label>
                           )}
-                          <button
-                            onClick={() => setFacturaAnularModal(f.numero_factura)}
-                            className="bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg"
-                          >
-                            Anular
-                          </button>
                         </div>
-                      )}
+
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => abrirModalPedido(f)}
+                            className="bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 font-extrabold uppercase px-3 py-2 rounded-lg transition"
+                          >
+                            🔍 Detalle / Guía
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              imprimirFacturaPDF(f, cliMatch?.email || f.cliente_correo || "")
+                            }
+                            className="bg-purple-600/25 hover:bg-purple-600 border border-purple-500/40 text-purple-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg transition"
+                          >
+                            📄 PDF
+                          </button>
+
+                          {f.estado_pago !== "ANULADA" && (
+                            <>
+                              {!f.despachado && (
+                                <button
+                                  onClick={() => despacharPedido(f.numero_factura)}
+                                  className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold uppercase px-3 py-2 rounded-lg"
+                                >
+                                  ✓ Despachar
+                                </button>
+                              )}
+                              <button
+                                onClick={() => setFacturaAnularModal(f.numero_factura)}
+                                className="bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg"
+                              >
+                                Anular
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
         )}
 
-        {/* VENTA ASISTIDA WHATSAPP / POS */}
+        {/* VENTA ASISTIDA WHATSAPP / POS (FORMATO EXACTO INTERFAZ CLIENTE + GUARDADO SUPABASE) */}
         {tabActiva === "venta_asistida" && (
           <form
             onSubmit={registrarVentaAsistida}
@@ -1870,42 +3552,90 @@ export default function UrbanStreetAdminPanel() {
           >
             <div>
               <span className="text-[10px] font-black uppercase tracking-widest text-purple-400">
-                Facturación Directa a nombre de {usuarioActual.nombre}
+                Despacho directo desde Bogotá D.C. • Asesor: {usuarioActual.nombre}
               </span>
               <h2 className="text-xl font-black uppercase mt-1">
-                🛍️ Registrar Venta WhatsApp / POS
+                🛍️ Despacho y Pago Seguro (Venta WhatsApp)
               </h2>
             </div>
 
             {clientesLista.length > 0 && (
-              <div className="bg-purple-950/30 border border-purple-500/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <span className="font-bold text-purple-300">👤 ¿Cliente ya registrado?</span>
-                <select
-                  defaultValue=""
-                  onChange={(e) => {
-                    const cli = clientesLista.find((c) => c.id === e.target.value);
-                    if (cli) {
-                      setVClienteNombre(cli.nombre);
-                      setVClienteWa(cli.whatsapp);
-                      if (cli.ciudad) setVCiudad(cli.ciudad);
-                      if (cli.direccion) setVDireccion(cli.direccion);
-                    }
-                  }}
-                  className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-1.5 text-xs sm:w-72"
-                >
-                  <option value="">-- Seleccionar cliente para autocompletar --</option>
-                  {clientesLista.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.nombre} ({c.whatsapp})
+              <div className="bg-purple-950/30 border border-purple-500/30 rounded-xl p-3.5 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-purple-300">
+                    👤 Buscar cliente registrado (por nombre, WhatsApp o correo):
+                  </span>
+                  <span className="text-[10px] text-zinc-400">
+                    {clientesSugeridosVenta.length} coincidencia(s)
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="🔍 Escribe nombre, celular o correo..."
+                    value={busquedaClienteVenta}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setBusquedaClienteVenta(val);
+                      const q = val.trim().toLowerCase();
+                      if (q.length >= 4) {
+                        const exacto = clientesLista.find(
+                          (c) =>
+                            c.nombre.toLowerCase() === q ||
+                            normalizarTelefono(c.whatsapp) === normalizarTelefono(val) ||
+                            (c.email && c.email.toLowerCase() === q)
+                        );
+                        if (exacto) {
+                          setVClienteNombre(exacto.nombre);
+                          setVClienteWa(exacto.whatsapp);
+                          setVClienteEmail(exacto.email || "");
+                          if (exacto.pais && UBICACIONES_DISPONIBLES[exacto.pais]) {
+                            setVPais(exacto.pais);
+                          }
+                          if (exacto.departamento) setVDepto(exacto.departamento);
+                          if (exacto.ciudad) setVCiudad(exacto.ciudad);
+                          if (exacto.direccion) setVDireccion(exacto.direccion);
+                        }
+                      }
+                    }}
+                    className="bg-zinc-900 border border-zinc-700 focus:border-purple-500 rounded-lg px-3 py-2 text-xs"
+                  />
+
+                  <select
+                    value=""
+                    onChange={(e) => {
+                      const cli = clientesLista.find((c) => c.id === e.target.value);
+                      if (cli) {
+                        setVClienteNombre(cli.nombre);
+                        setVClienteWa(cli.whatsapp);
+                        setVClienteEmail(cli.email || "");
+                        if (cli.pais && UBICACIONES_DISPONIBLES[cli.pais]) setVPais(cli.pais);
+                        if (cli.departamento) setVDepto(cli.departamento);
+                        if (cli.ciudad) setVCiudad(cli.ciudad);
+                        if (cli.direccion) setVDireccion(cli.direccion);
+                        mostrarAviso(`👤 Formulario autocompletado con ${cli.nombre}.`);
+                      }
+                    }}
+                    className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
+                  >
+                    <option value="">
+                      -- Seleccionar cliente ({clientesSugeridosVenta.length}) --
                     </option>
-                  ))}
-                </select>
+                    {clientesSugeridosVenta.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre} • {c.whatsapp}
+                        {c.email ? ` • ${c.email}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             )}
 
             <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-4 space-y-3">
               <label className="text-xs font-extrabold uppercase text-purple-300 block">
-                1. Agregar prendas al pedido:
+                1. Seleccionar prendas del pedido:
               </label>
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                 <select
@@ -1914,9 +3644,14 @@ export default function UrbanStreetAdminPanel() {
                     const pid = e.target.value;
                     setSelProdId(pid);
                     const p = productos.find((x) => x.id === pid);
-                    if (p) setSelTalla(Object.keys(p.tallas_stock)[0] || "M");
+                    if (p) {
+                      setSelColor(p.colores?.[0] || "Negro Carbón");
+                      setSelTalla(Object.keys(p.tallas_stock)[0] || "M");
+                    }
                   }}
-                  className="sm:col-span-6 bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
+                  className={`${
+                    coloresProdVenta.length > 0 ? "sm:col-span-4" : "sm:col-span-6"
+                  } bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs`}
                 >
                   {productos.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -1925,14 +3660,30 @@ export default function UrbanStreetAdminPanel() {
                   ))}
                 </select>
 
+                {coloresProdVenta.length > 0 && (
+                  <select
+                    value={selColor}
+                    onChange={(e) => setSelColor(e.target.value)}
+                    className="sm:col-span-3 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs"
+                  >
+                    {coloresProdVenta.map((col) => (
+                      <option key={col} value={col}>
+                        {col}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <select
                   value={selTalla}
                   onChange={(e) => setSelTalla(e.target.value)}
-                  className="sm:col-span-3 bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
+                  className={`${
+                    coloresProdVenta.length > 0 ? "sm:col-span-2" : "sm:col-span-3"
+                  } bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs`}
                 >
-                  {Object.entries(productoSeleccionadoVenta?.tallas_stock || {}).map(([t, st]) => (
+                  {Object.entries(tallasDisponiblesVenta).map(([t, st]) => (
                     <option key={t} value={t}>
-                      Talla {t} ({st} disp.)
+                      {t} ({st})
                     </option>
                   ))}
                 </select>
@@ -1958,13 +3709,18 @@ export default function UrbanStreetAdminPanel() {
                 <div className="space-y-1.5 pt-2 border-t border-zinc-800 text-xs">
                   {ventaItems.map((it, idx) => {
                     const p = productos.find((x) => x.id === it.producto_id);
+                    const unit = p ? (p.precio_descuento ?? p.precio) : 0;
                     return (
                       <div
                         key={idx}
                         className="flex justify-between items-center bg-zinc-900 px-3 py-2 rounded-lg"
                       >
                         <span>
-                          <strong>{p?.nombre}</strong> • Talla {it.talla} x{it.cantidad}
+                          <strong>{p?.nombre}</strong>
+                          {it.color ? ` [${it.color}]` : ""} • Talla {it.talla} x{it.cantidad}{" "}
+                          <span className="text-purple-400 font-bold">
+                            (${(unit * it.cantidad).toLocaleString("es-CO")})
+                          </span>
                         </span>
                         <button
                           type="button"
@@ -1980,89 +3736,204 @@ export default function UrbanStreetAdminPanel() {
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {/* BLOQUE DATOS DE ENVÍO CON SELECTORES IGUAL QUE INTERFAZ CLIENTE */}
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  required
+                  placeholder="WhatsApp (Ej: 3113489347)"
+                  value={vClienteWa}
+                  onChange={(e) => setVClienteWa(e.target.value)}
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-xs"
+                />
+                <input
+                  required
+                  placeholder="Nombre completo del cliente"
+                  value={vClienteNombre}
+                  onChange={(e) => setVClienteNombre(e.target.value)}
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-xs"
+                />
+              </div>
+
               <input
-                required
-                placeholder="Nombre completo del cliente"
-                value={vClienteNombre}
-                onChange={(e) => setVClienteNombre(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
+                type="email"
+                placeholder="Correo electrónico para recibo (opcional)"
+                value={vClienteEmail}
+                onChange={(e) => setVClienteEmail(e.target.value)}
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-xs"
               />
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <select
+                  value={vPais}
+                  onChange={(e) => {
+                    const nuevoPais = e.target.value;
+                    setVPais(nuevoPais);
+                    const primerDepto = Object.keys(UBICACIONES_DISPONIBLES[nuevoPais] || {})[0] || "";
+                    setVDepto(primerDepto);
+                    const primeraCiudad =
+                      UBICACIONES_DISPONIBLES[nuevoPais]?.[primerDepto]?.[0] || "";
+                    setVCiudad(primeraCiudad);
+                  }}
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3 py-2.5 text-xs font-bold"
+                >
+                  {Object.keys(UBICACIONES_DISPONIBLES).map((pais) => (
+                    <option key={pais} value={pais}>
+                      {pais}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={vDepto}
+                  onChange={(e) => {
+                    const nuevoDepto = e.target.value;
+                    setVDepto(nuevoDepto);
+                    const primeraCiudad =
+                      UBICACIONES_DISPONIBLES[vPais]?.[nuevoDepto]?.[0] || nuevoDepto;
+                    setVCiudad(primeraCiudad);
+                  }}
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3 py-2.5 text-xs font-bold"
+                >
+                  {departamentosDisponiblesVenta.map((dep) => (
+                    <option key={dep} value={dep}>
+                      {dep}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={vCiudad}
+                  onChange={(e) => setVCiudad(e.target.value)}
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3 py-2.5 text-xs font-bold"
+                >
+                  {ciudadesDisponiblesVenta.map((ciu) => (
+                    <option key={ciu} value={ciu}>
+                      {ciu}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <input
                 required
-                placeholder="WhatsApp del cliente"
-                value={vClienteWa}
-                onChange={(e) => setVClienteWa(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
-              />
-              <input
-                required
-                placeholder="País"
-                value={vPais}
-                onChange={(e) => setVPais(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
-              />
-              <input
-                required
-                placeholder="Departamento"
-                value={vDepto}
-                onChange={(e) => setVDepto(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
-              />
-              <input
-                required
-                placeholder="Ciudad"
-                value={vCiudad}
-                onChange={(e) => setVCiudad(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
-              />
-              <input
-                required
-                placeholder="Dirección completa de entrega"
+                placeholder="Dirección completa (Calle/Carrera, Barrio, Apto)"
                 value={vDireccion}
                 onChange={(e) => setVDireccion(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-xl px-3.5 py-2.5 text-xs"
               />
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <select
-                value={vTipoEntrega}
-                onChange={(e) => setVTipoEntrega(e.target.value)}
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
-              >
-                <option value="Estándar Programado">🚚 Estándar Programado</option>
-                <option value="Express Hoy Mismo">⚡ Express Hoy Mismo</option>
-              </select>
-              <input
-                value={vFechaEntrega}
-                onChange={(e) => setVFechaEntrega(e.target.value)}
-                placeholder="Franja de entrega"
-                className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 text-xs"
-              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <select
+                  value={vTipoEntrega}
+                  onChange={(e) => setVTipoEntrega(e.target.value)}
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3 py-2.5 text-xs"
+                >
+                  <option value="Estándar Programado">🚚 Estándar (Desde Bogotá)</option>
+                  <option value="Express Hoy Mismo">⚡ Express Hoy Mismo</option>
+                </select>
+                <input
+                  value={vFechaEntrega}
+                  onChange={(e) => setVFechaEntrega(e.target.value)}
+                  placeholder="Franja de entrega"
+                  className="bg-zinc-900 border border-zinc-700 rounded-xl px-3 py-2.5 text-xs"
+                />
+              </div>
+
               <select
                 value={vMetodoPago}
                 onChange={(e) => setVMetodoPago(e.target.value)}
-                className="bg-zinc-900 border border-purple-500/60 rounded-lg px-3 py-2.5 text-xs font-bold"
+                className="w-full bg-zinc-900 border border-purple-500/60 rounded-xl px-3.5 py-2.5 text-xs font-bold"
               >
                 <option value="TRANSFERENCIA_RECIBIDA">📲 Transferencia Nequi / Bancolombia</option>
+                <option value="WOMPI">💳 Pasarela Segura Wompi (PSE, Nequi, Tarjetas)</option>
                 <option value="CONTRAENTREGA">💵 Pago Contraentrega</option>
-                <option value="WOMPI">💳 Link de Pago Wompi</option>
               </select>
+            </div>
+
+            {/* RESUMEN EN VIVO IDENTICO A LA INTERFAZ DEL CLIENTE */}
+            <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-4 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between pb-1 border-b border-zinc-800/70">
+                <span className="text-[10px] font-black uppercase text-purple-400">
+                  Resumen de Facturación
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-zinc-400">Editar domicilio COP:</span>
+                  <input
+                    type="number"
+                    min={0}
+                    placeholder={String(domicilioSugeridoVenta)}
+                    value={vDomicilioManual}
+                    onChange={(e) => setVDomicilioManual(e.target.value)}
+                    className="w-24 bg-zinc-900 border border-zinc-700 rounded px-2 py-1 text-right font-bold"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-between text-zinc-300">
+                <span>Subtotal prendas ({totalPrendasVenta} unid.):</span>
+                <span className="font-bold">
+                  ${subtotalPrendasVenta.toLocaleString("es-CO")} COP
+                </span>
+              </div>
+
+              {descuentoCalculadoVenta > 0 && (
+                <div className="flex justify-between text-emerald-400 font-bold">
+                  <span>Descuento Combo / Promo:</span>
+                  <span>-${descuentoCalculadoVenta.toLocaleString("es-CO")} COP</span>
+                </div>
+              )}
+
+              <div className="flex justify-between text-zinc-300">
+                <span>
+                  Domicilio (
+                  {vPais !== "Colombia"
+                    ? `Envío Internacional ${vPais}`
+                    : vCiudad.toLowerCase().includes("bogot")
+                    ? `1 a 2 días hábiles (${vCiudad})`
+                    : `2 a 4 días hábiles (${vCiudad})`}
+                  ):
+                </span>
+                <span
+                  className={
+                    domicilioFinalVenta === 0
+                      ? "text-emerald-400 font-black"
+                      : "text-purple-400 font-black"
+                  }
+                >
+                  {domicilioFinalVenta === 0
+                    ? "GRATIS ($0 COP)"
+                    : `$${domicilioFinalVenta.toLocaleString("es-CO")} COP`}
+                </span>
+              </div>
+
+              <div className="flex justify-between items-center pt-2 border-t border-zinc-800 text-sm font-black">
+                <span className="uppercase">TOTAL A PAGAR:</span>
+                <span className="text-lg text-purple-400">
+                  ${totalFinalVenta.toLocaleString("es-CO")} COP
+                </span>
+              </div>
             </div>
 
             <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div>
                 <span className="font-bold text-zinc-300 block">
-                  Comprobante de transferencia (opcional):
+                  📎 Adjuntar comprobante de pago (opcional o desde Pedidos):
                 </span>
                 {vComprobanteUrl && (
-                  <span className="text-emerald-400 text-[11px]">✓ Archivo listo</span>
+                  <a
+                    href={resolverUrlMedia(vComprobanteUrl)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-emerald-400 text-[11px] underline font-bold"
+                  >
+                    ✓ {vComprobanteNombre || "Comprobante guardado en Supabase"}
+                  </a>
                 )}
               </div>
               <input
                 type="file"
-                accept="image/*,.pdf"
+                accept="*/*"
                 disabled={subiendoComprobante}
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -2074,14 +3945,15 @@ export default function UrbanStreetAdminPanel() {
 
             <button
               type="submit"
+              disabled={subiendoComprobante}
               className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3.5 rounded-xl text-xs shadow-lg shadow-purple-700/30"
             >
-              ✅ Emitir Factura y Descontar Inventario
+              ✅ Generar Factura PDF, Guardar en Supabase y Descontar Stock →
             </button>
           </form>
         )}
 
-        {/* MÓDULO DE CLIENTES Y FIDELIZACIÓN */}
+        {/* MÓDULO DE CLIENTES Y FIDELIZACIÓN CON EDICIÓN */}
         {tabActiva === "clientes" && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <form
@@ -2231,7 +4103,8 @@ export default function UrbanStreetAdminPanel() {
                   {clientesFiltrados.map((c) => (
                     <div
                       key={c.id}
-                      className="bg-[#121216] border border-zinc-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      onClick={() => setClienteEditandoModal(c)}
+                      className="cursor-pointer bg-[#121216] hover:bg-[#17171d] border border-zinc-800 hover:border-purple-500/40 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition"
                     >
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
@@ -2265,6 +4138,7 @@ export default function UrbanStreetAdminPanel() {
                             href={`https://wa.me/57${c.whatsapp.replace(/\D/g, "")}`}
                             target="_blank"
                             rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
                             className="text-emerald-400 underline font-bold"
                           >
                             {c.whatsapp}
@@ -2280,7 +4154,10 @@ export default function UrbanStreetAdminPanel() {
                         </p>
                       </div>
 
-                      <div className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0 border-t sm:border-t-0 pt-3 sm:pt-0 border-zinc-800">
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className="flex sm:flex-col items-center sm:items-end justify-between gap-2 shrink-0 border-t sm:border-t-0 pt-3 sm:pt-0 border-zinc-800"
+                      >
                         <div className="sm:text-right">
                           <span className="text-base font-black text-purple-400 block">
                             {c.totalCompras} {c.totalCompras === 1 ? "compra" : "compras"}
@@ -2291,20 +4168,33 @@ export default function UrbanStreetAdminPanel() {
                           </span>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setVClienteNombre(c.nombre);
-                            setVClienteWa(c.whatsapp);
-                            if (c.ciudad) setVCiudad(c.ciudad);
-                            if (c.direccion) setVDireccion(c.direccion);
-                            setTabActiva("venta_asistida");
-                            mostrarAviso(`🛍️ Datos de ${c.nombre} cargados en Venta WhatsApp.`);
-                          }}
-                          className="bg-purple-600/20 hover:bg-purple-600 border border-purple-500/40 text-purple-200 hover:text-white font-extrabold uppercase px-3 py-1.5 rounded-lg text-[10px] transition"
-                        >
-                          + Registrar Venta
-                        </button>
+                        <div className="flex flex-wrap gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setClienteEditandoModal(c)}
+                            className="bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 font-extrabold uppercase px-2.5 py-1.5 rounded-lg text-[10px] transition"
+                          >
+                            ✏️ Editar
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setVClienteNombre(c.nombre);
+                              setVClienteWa(c.whatsapp);
+                              setVClienteEmail(c.email || "");
+                              if (c.pais && UBICACIONES_DISPONIBLES[c.pais]) setVPais(c.pais);
+                              if (c.departamento) setVDepto(c.departamento);
+                              if (c.ciudad) setVCiudad(c.ciudad);
+                              if (c.direccion) setVDireccion(c.direccion);
+                              setTabActiva("venta_asistida");
+                              mostrarAviso(`🛍️ Datos de ${c.nombre} cargados en Venta WhatsApp.`);
+                            }}
+                            className="bg-purple-600/20 hover:bg-purple-600 border border-purple-500/40 text-purple-200 hover:text-white font-extrabold uppercase px-3 py-1.5 rounded-lg text-[10px] transition"
+                          >
+                            + Registrar Venta
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -2340,7 +4230,7 @@ export default function UrbanStreetAdminPanel() {
           </div>
         )}
 
-        {/* CATÁLOGO ADMIN (COLORES + COLOR PERSONALIZADO + TALLAS POR GÉNERO/PRENDA + STOCK POR COLOR, TALLA Y TOTAL) */}
+        {/* CATÁLOGO ADMIN */}
         {tabActiva === "catalogo" && esAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <form
@@ -2476,9 +4366,7 @@ export default function UrbanStreetAdminPanel() {
                   })}
                 </div>
 
-                {coloresForm.some(
-                  (c) => !CATALOGO_COLORES.some((base) => base.nombre === c)
-                ) && (
+                {coloresForm.some((c) => !CATALOGO_COLORES.some((base) => base.nombre === c)) && (
                   <div className="flex flex-wrap gap-1.5">
                     {coloresForm
                       .filter((c) => !CATALOGO_COLORES.some((base) => base.nombre === c))
@@ -2606,7 +4494,7 @@ export default function UrbanStreetAdminPanel() {
                 )}
               </div>
 
-              {/* Tallas según género/categoría + Stock por Color, Talla y Total */}
+              {/* Matriz Color x Talla */}
               <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-extrabold uppercase text-purple-300">
@@ -2659,7 +4547,6 @@ export default function UrbanStreetAdminPanel() {
                   })}
                 </div>
 
-                {/* Matriz Color x Talla */}
                 <div className="space-y-2.5 pt-1">
                   {coloresForm.map((color) => {
                     const subtotalColor = tallasFormKeys.reduce(
@@ -2807,11 +4694,12 @@ export default function UrbanStreetAdminPanel() {
                 const stockMapProd = stockEditando[p.id] || p.tallas_stock;
                 const tallasProdKeys = Object.keys(stockMapProd);
                 const coloresProd = coloresEditando[p.id] || p.colores || ["Negro Carbón"];
+                const matrizOrigen = p.colores_stock || p.stock_por_color_talla;
                 const matrizProd =
                   matrizEditando[p.id] ||
-                  construirMatrizInicial(coloresProd, stockMapProd, p.stock_por_color_talla);
+                  construirMatrizInicial(coloresProd, stockMapProd, matrizOrigen);
                 const totalStockProd =
-                  matrizEditando[p.id] || p.stock_por_color_talla
+                  matrizEditando[p.id] || matrizOrigen
                     ? calcularStockTotalMatriz(matrizProd)
                     : calcularStockTotalPlano(stockMapProd);
                 const customInput = nuevoColorProd[p.id] || { nombre: "", hex: "#9333EA" };
@@ -2898,9 +4786,7 @@ export default function UrbanStreetAdminPanel() {
                           Galería de Fotos ({galeriaProd.length})
                         </span>
                         <label className="cursor-pointer bg-zinc-900 hover:bg-purple-600/30 border border-zinc-700 hover:border-purple-500 text-purple-300 text-[10px] font-extrabold uppercase px-2.5 py-1 rounded-lg">
-                          {subiendoExtraProdId === p.id
-                            ? "⏳ Subiendo..."
-                            : "+ Añadir más fotos"}
+                          {subiendoExtraProdId === p.id ? "⏳ Subiendo..." : "+ Añadir más fotos"}
                           <input
                             type="file"
                             accept="image/*"
@@ -2960,7 +4846,6 @@ export default function UrbanStreetAdminPanel() {
                         />
                       </div>
 
-                      {/* Colores y stock por color y talla */}
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[10px] font-extrabold uppercase text-purple-300">
@@ -3099,7 +4984,7 @@ export default function UrbanStreetAdminPanel() {
                               {
                                 tallas_stock: tallasActualizadas,
                                 colores: coloresProd,
-                                stock_por_color_talla: matrizProd,
+                                colores_stock: matrizProd,
                                 precio: pr,
                                 precio_descuento: of,
                                 descripcion: editPrecio.descripcion,
@@ -3282,7 +5167,7 @@ export default function UrbanStreetAdminPanel() {
           </div>
         )}
 
-        {/* EQUIPO STAFF */}
+        {/* EQUIPO STAFF CON CARGOS PERSONALIZADOS Y ASCENSOS SIN PERDER TRAYECTORIA */}
         {tabActiva === "staff" && esAdmin && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <form
@@ -3291,10 +5176,10 @@ export default function UrbanStreetAdminPanel() {
             >
               <div>
                 <span className="text-[10px] font-black uppercase tracking-widest text-purple-400">
-                  Control de Accesos
+                  Control de Accesos y Cargos
                 </span>
                 <h2 className="text-lg font-black uppercase mt-0.5">
-                  ➕ Crear Administrador o Vendedor
+                  ➕ Agregar Integrante al Equipo
                 </h2>
               </div>
 
@@ -3312,17 +5197,32 @@ export default function UrbanStreetAdminPanel() {
               </div>
 
               <div>
-                <label className="text-zinc-400 font-bold block mb-1">Rol asignado:</label>
+                <label className="text-zinc-400 font-bold block mb-1">
+                  Cargo personalizado (Ej: Asesor Senior, Líder Comercial, Bodega):
+                </label>
+                <input
+                  required
+                  placeholder="Escribe el cargo exacto..."
+                  value={staffCargo}
+                  onChange={(e) => setStaffCargo(e.target.value)}
+                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5"
+                />
+              </div>
+
+              <div>
+                <label className="text-zinc-400 font-bold block mb-1">
+                  Nivel de permisos en plataforma:
+                </label>
                 <select
                   value={staffRol}
                   onChange={(e) => setStaffRol(e.target.value as "VENDEDOR" | "ADMIN")}
                   className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 font-bold"
                 >
                   <option value="VENDEDOR">
-                    🛍️ VENDEDOR (Ventas WhatsApp, Clientes, Pedidos y Mis Ventas)
+                    🛍️ PERMISOS VENDEDOR (Ventas WhatsApp, Clientes, Pedidos y Mis Ventas)
                   </option>
                   <option value="ADMIN">
-                    👑 ADMINISTRADOR (Acceso Total, Catálogo, Dashboard y Equipo)
+                    👑 PERMISOS ADMINISTRADOR (Acceso Total, Catálogo, Dashboard y Equipo)
                   </option>
                 </select>
               </div>
@@ -3333,7 +5233,7 @@ export default function UrbanStreetAdminPanel() {
                 </label>
                 <input
                   required
-                  placeholder="Ej: ADMIN-LAURA-2026 o VENDEDOR-02"
+                  placeholder="Ej: VENDEDOR-LAURA-2026"
                   value={staffToken}
                   onChange={(e) => setStaffToken(e.target.value)}
                   className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2.5 font-mono"
@@ -3349,47 +5249,95 @@ export default function UrbanStreetAdminPanel() {
             </form>
 
             <div className="lg:col-span-7 space-y-3">
-              {staffLista.map((u) => (
-                <div
-                  key={u.id}
-                  className="bg-[#121216] border border-zinc-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span
-                        className={`px-2.5 py-0.5 rounded font-black text-[10px] uppercase ${
-                          u.rol === "ADMIN"
-                            ? "bg-purple-600 text-white"
-                            : "bg-emerald-600/20 text-emerald-300 border border-emerald-500/40"
-                        }`}
-                      >
-                        {u.rol === "ADMIN" ? "👑 ADMINISTRADOR" : "🛍️ VENDEDOR"}
-                      </span>
-                      <span className="text-zinc-500 font-mono">{u.id}</span>
-                    </div>
-                    <h3 className="text-sm font-black mt-1">{u.nombre}</h3>
-                    <p className="text-zinc-400 font-mono mt-0.5">
-                      Clave: <strong className="text-zinc-200">{u.token_acceso}</strong>
-                    </p>
-                  </div>
+              {staffLista.map((u) => {
+                const ventasAsesor = pedidos.filter(
+                  (f) =>
+                    f.estado_pago !== "ANULADA" &&
+                    f.vendedor_nombre.trim().toLowerCase() === u.nombre.trim().toLowerCase()
+                );
+                const totalVentasAsesor = ventasAsesor.reduce(
+                  (acc, f) => acc + Number(f.total_pagado_cop || 0),
+                  0
+                );
 
-                  {u.id !== "STF-001" && (
-                    <button
-                      onClick={() => eliminarUsuarioStaff(u.id, u.nombre)}
-                      className="bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg transition"
-                    >
-                      Eliminar Acceso
-                    </button>
-                  )}
-                </div>
-              ))}
+                return (
+                  <div
+                    key={u.id}
+                    className="bg-[#121216] border border-zinc-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`px-2.5 py-0.5 rounded font-black text-[10px] uppercase ${
+                            u.rol === "ADMIN"
+                              ? "bg-purple-600 text-white"
+                              : "bg-emerald-600/20 text-emerald-300 border border-emerald-500/40"
+                          }`}
+                        >
+                          {u.rol === "ADMIN" ? "👑 PERMISOS ADMIN" : "🛍️ PERMISOS VENDEDOR"}
+                        </span>
+                        <span className="bg-zinc-900 border border-zinc-700 text-purple-300 px-2 py-0.5 rounded text-[10px] font-bold">
+                          {u.cargo ||
+                            (u.rol === "ADMIN" ? "Administrador General" : "Asesor Comercial")}
+                        </span>
+                        <span className="text-zinc-500 font-mono">{u.id}</span>
+                      </div>
+                      <h3 className="text-sm font-black">{u.nombre}</h3>
+                      <p className="text-zinc-400 font-mono">
+                        Clave: <strong className="text-zinc-200">{u.token_acceso}</strong>
+                      </p>
+                      <p className="text-[11px] text-emerald-400 font-bold">
+                        📈 Trayectoria acumulada: {ventasAsesor.length} venta(s) • $
+                        {totalVentasAsesor.toLocaleString("es-CO")} COP
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setStaffEditandoModal({
+                            ...u,
+                            cargo:
+                              u.cargo ||
+                              (u.rol === "ADMIN" ? "Administrador General" : "Asesor Comercial"),
+                          })
+                        }
+                        className="bg-purple-600/20 hover:bg-purple-600 border border-purple-500/40 text-purple-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg transition"
+                      >
+                        🚀 Ascender / Editar Cargo
+                      </button>
+
+                      {u.id !== "STF-001" && (
+                        <button
+                          onClick={() => eliminarUsuarioStaff(u.id, u.nombre)}
+                          className="bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-200 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg transition"
+                        >
+                          Eliminar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
 
-        {/* POSTULACIONES CVS */}
+        {/* POSTULACIONES CVS (SIN BOTÓN CSV DE CANDIDATOS) */}
         {tabActiva === "postulaciones" && esAdmin && (
-          <div className="space-y-3 text-xs">
+          <div className="space-y-4 text-xs">
+            <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-black uppercase text-purple-400">
+                  💼 Base de Candidatos ({postulaciones.length})
+                </h2>
+                <p className="text-zinc-400 text-[11px]">
+                  Hojas de vida recibidas desde la sección Trabaja con Nosotros.
+                </p>
+              </div>
+            </div>
+
             {postulaciones.length === 0 ? (
               <div className="bg-[#121216] border border-zinc-800 rounded-2xl p-10 text-center text-zinc-500">
                 Aún no hay hojas de vida recibidas.
@@ -3423,25 +5371,553 @@ export default function UrbanStreetAdminPanel() {
         )}
       </main>
 
+      {/* MODAL FLOTANTE DETALLE DE VENTA + LOGÍSTICA (DESPACHADO / EN CAMINO CON GUÍA) + COMPROBANTE + PDF */}
+      {pedidoSeleccionadoModal && (
+        <div
+          onClick={() => setPedidoSeleccionadoModal(null)}
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-2xl w-full p-6 space-y-5 text-xs shadow-2xl my-auto"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-800 pb-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="bg-purple-600 text-white font-black px-2.5 py-0.5 rounded text-sm">
+                    {pedidoSeleccionadoModal.numero_factura}
+                  </span>
+                  <span className="text-zinc-400">{pedidoSeleccionadoModal.fecha_emision}</span>
+                  <span
+                    className={`font-black px-2 py-0.5 rounded ${
+                      pedidoSeleccionadoModal.estado_pago === "ANULADA"
+                        ? "bg-rose-600/30 text-rose-300"
+                        : pedidoSeleccionadoModal.estado_pago.includes("PENDIENTE")
+                        ? "bg-amber-500/20 text-amber-300"
+                        : "bg-emerald-600/20 text-emerald-300"
+                    }`}
+                  >
+                    {pedidoSeleccionadoModal.estado_pago}
+                  </span>
+                  <span
+                    className={`font-black px-2 py-0.5 rounded ${
+                      obtenerTextoEstadoLogistico(pedidoSeleccionadoModal).clase
+                    }`}
+                  >
+                    {obtenerTextoEstadoLogistico(pedidoSeleccionadoModal).etiqueta}
+                  </span>
+                </div>
+                <h3 className="text-lg font-black uppercase mt-1.5">
+                  Detalle Completo de la Venta
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPedidoSeleccionadoModal(null)}
+                className="bg-zinc-800 hover:bg-zinc-700 w-8 h-8 rounded-lg font-black"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-1">
+                <span className="text-[10px] font-black uppercase text-purple-400 block">
+                  👤 Información del Cliente
+                </span>
+                <p className="font-bold text-sm">{pedidoSeleccionadoModal.cliente_nombre}</p>
+                <p className="text-zinc-300">
+                  📱 WhatsApp: {pedidoSeleccionadoModal.cliente_whatsapp}
+                </p>
+                {pedidoSeleccionadoModal.cliente_correo && (
+                  <p className="text-zinc-300">
+                    ✉️ Correo: {pedidoSeleccionadoModal.cliente_correo}
+                  </p>
+                )}
+                <p className="text-zinc-400">
+                  📍 {pedidoSeleccionadoModal.ciudad}, {pedidoSeleccionadoModal.departamento} (
+                  {pedidoSeleccionadoModal.pais})
+                </p>
+                <p className="text-zinc-400">🏠 {pedidoSeleccionadoModal.direccion_envio}</p>
+              </div>
+
+              <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-1">
+                <span className="text-[10px] font-black uppercase text-purple-400 block">
+                  🚚 Logística y Canal
+                </span>
+                <p className="text-zinc-300">
+                  <strong>Asesor:</strong> {pedidoSeleccionadoModal.vendedor_nombre}
+                </p>
+                <p className="text-zinc-300">
+                  <strong>Canal:</strong> {pedidoSeleccionadoModal.canal_venta}
+                </p>
+                <p className="text-zinc-300">
+                  <strong>Método Pago:</strong> {pedidoSeleccionadoModal.metodo_pago}
+                </p>
+                <p className="text-zinc-300">
+                  <strong>Entrega:</strong> {pedidoSeleccionadoModal.tipo_entrega}
+                </p>
+                <p className="text-zinc-400">
+                  <strong>Programación:</strong> {pedidoSeleccionadoModal.fecha_entrega_programada}
+                </p>
+                {pedidoSeleccionadoModal.numero_guia && (
+                  <p className="text-amber-300 font-bold pt-1">
+                    📦 {pedidoSeleccionadoModal.transportadora || "Transportadora"} • Guía #
+                    {pedidoSeleccionadoModal.numero_guia}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* CONTROL LOGÍSTICO Y COMPROBANTE DENTRO DEL MODAL */}
+            {pedidoSeleccionadoModal.estado_pago !== "ANULADA" && (
+              <div className="bg-zinc-950 border border-amber-500/30 rounded-xl p-3.5 space-y-3">
+                <span className="text-[10px] font-black uppercase text-amber-300 block">
+                  🚚 Gestión de Despacho, Transportadora y Guía
+                </span>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <select
+                    value={guiaModalTransportadora}
+                    onChange={(e) => setGuiaModalTransportadora(e.target.value)}
+                    className="sm:col-span-4 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs font-bold"
+                  >
+                    <option value="Interrapidísimo">Interrapidísimo</option>
+                    <option value="Servientrega">Servientrega</option>
+                    <option value="Coordinadora">Coordinadora</option>
+                    <option value="Envía">Envía</option>
+                    <option value="TCC">TCC</option>
+                    <option value="Domiciliario Propio Bogotá">Domiciliario Propio Bogotá</option>
+                    <option value="DHL / FedEx Internacional">DHL / FedEx Internacional</option>
+                  </select>
+
+                  <input
+                    type="text"
+                    placeholder="Número de guía / rastreo..."
+                    value={guiaModalNumero}
+                    onChange={(e) => setGuiaModalNumero(e.target.value)}
+                    className="sm:col-span-4 bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs font-mono"
+                  />
+
+                  <button
+                    type="button"
+                    onClick={() => guardarGuiaEnCaminoPedido(pedidoSeleccionadoModal)}
+                    className="sm:col-span-4 bg-amber-500 hover:bg-amber-400 text-black font-extrabold uppercase px-3 py-2 rounded-lg text-[11px] transition"
+                  >
+                    🚚 En Camino / Guardar Guía
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-800/80">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {!pedidoSeleccionadoModal.despachado && (
+                      <button
+                        type="button"
+                        onClick={() => despacharPedido(pedidoSeleccionadoModal.numero_factura)}
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold uppercase px-3 py-1.5 rounded-lg text-[11px]"
+                      >
+                        ✓ Marcar Despachado
+                      </button>
+                    )}
+
+                    <label className="cursor-pointer bg-sky-600/20 hover:bg-sky-600 border border-sky-500/40 text-sky-300 hover:text-white font-extrabold uppercase px-3 py-1.5 rounded-lg text-[11px] transition">
+                      {subiendoCompPedido
+                        ? "⏳ Subiendo comprobante..."
+                        : pedidoSeleccionadoModal.comprobante_url
+                        ? "🔄 Reemplazar Comprobante"
+                        : "📎 Subir Comprobante de Pago"}
+                      <input
+                        type="file"
+                        accept="*/*"
+                        disabled={subiendoCompPedido}
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) adjuntarComprobanteAPedidoExistente(pedidoSeleccionadoModal, file);
+                        }}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setFacturaAnularModal(pedidoSeleccionadoModal.numero_factura)}
+                    className="bg-rose-600/20 hover:bg-rose-600 border border-rose-500/40 text-rose-300 hover:text-white font-extrabold uppercase px-3 py-1.5 rounded-lg text-[11px] transition"
+                  >
+                    ❌ Anular Venta
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {pedidoSeleccionadoModal.motivo_anulacion && (
+              <div className="bg-rose-950/40 border border-rose-500/40 rounded-xl p-3 text-rose-200">
+                <strong>Factura Anulada ({pedidoSeleccionadoModal.anulado_por}):</strong>{" "}
+                {pedidoSeleccionadoModal.motivo_anulacion}
+              </div>
+            )}
+
+            <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-2">
+              <span className="text-[10px] font-black uppercase text-purple-400 block">
+                🛍️ Prendas Facturadas
+              </span>
+              {Array.isArray(pedidoSeleccionadoModal.items) &&
+              pedidoSeleccionadoModal.items.length > 0 ? (
+                <div className="space-y-1.5">
+                  {pedidoSeleccionadoModal.items.map((it, idx) => (
+                    <div
+                      key={idx}
+                      className="flex justify-between items-center bg-zinc-900 px-3 py-2 rounded-lg"
+                    >
+                      <div>
+                        <strong className="text-white">{it.nombre}</strong>
+                        <span className="text-zinc-400 block text-[11px]">
+                          Talla: {it.talla} {it.color ? `• Color: ${it.color}` : ""} • Cant:{" "}
+                          {it.cantidad} x ${Number(it.precio_unitario || 0).toLocaleString("es-CO")}
+                        </span>
+                      </div>
+                      <span className="font-black text-purple-300">
+                        $
+                        {(
+                          Number(it.precio_unitario || 0) * Number(it.cantidad || 1)
+                        ).toLocaleString("es-CO")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-zinc-200">{pedidoSeleccionadoModal.detalle_items}</p>
+              )}
+            </div>
+
+            <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3.5 space-y-1.5">
+              <div className="flex justify-between text-zinc-400">
+                <span>Subtotal Prendas:</span>
+                <span>
+                  ${Number(pedidoSeleccionadoModal.subtotal_prendas_cop || 0).toLocaleString("es-CO")}{" "}
+                  COP
+                </span>
+              </div>
+              {Number(pedidoSeleccionadoModal.descuento_aplicado_cop || 0) > 0 && (
+                <div className="flex justify-between text-emerald-400 font-bold">
+                  <span>Descuento Aplicado:</span>
+                  <span>
+                    -$
+                    {Number(pedidoSeleccionadoModal.descuento_aplicado_cop).toLocaleString("es-CO")}{" "}
+                    COP
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between text-zinc-300">
+                <span>Tarifa Domicilio:</span>
+                <span className="font-bold">
+                  {Number(pedidoSeleccionadoModal.valor_domicilio_cop || 0) === 0
+                    ? "GRATIS ($0 COP)"
+                    : `$${Number(pedidoSeleccionadoModal.valor_domicilio_cop).toLocaleString("es-CO")} COP`}
+                </span>
+              </div>
+              <div className="flex justify-between items-center pt-2 border-t border-zinc-800 text-sm font-black">
+                <span>TOTAL FACTURA:</span>
+                <span className="text-lg text-purple-400">
+                  ${Number(pedidoSeleccionadoModal.total_pagado_cop || 0).toLocaleString("es-CO")}{" "}
+                  COP
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <div>
+                {pedidoSeleccionadoModal.comprobante_url && (
+                  <a
+                    href={resolverUrlMedia(pedidoSeleccionadoModal.comprobante_url)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="bg-sky-600/20 hover:bg-sky-600 border border-sky-500/40 text-sky-300 hover:text-white font-extrabold uppercase px-3 py-2 rounded-lg inline-block transition"
+                  >
+                    📎 Ver Comprobante Adjunto
+                  </a>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const cliMatch = clientesLista.find(
+                    (c) =>
+                      normalizarTelefono(c.whatsapp) ===
+                      normalizarTelefono(pedidoSeleccionadoModal.cliente_whatsapp)
+                  );
+                  imprimirFacturaPDF(
+                    pedidoSeleccionadoModal,
+                    cliMatch?.email || pedidoSeleccionadoModal.cliente_correo || ""
+                  );
+                }}
+                className="bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase px-4 py-2 rounded-lg"
+              >
+                📄 Descargar Factura PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL EDITAR DATOS DEL CLIENTE */}
+      {clienteEditandoModal && (
+        <div
+          onClick={() => setClienteEditandoModal(null)}
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={guardarEdicionCliente}
+            className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-md w-full p-6 space-y-3.5 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div>
+                <span className="text-[10px] font-black uppercase text-purple-400">
+                  Ficha CRM • {clienteEditandoModal.id}
+                </span>
+                <h3 className="text-base font-black uppercase">✏️ Editar Información Cliente</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClienteEditandoModal(null)}
+                className="bg-zinc-800 w-7 h-7 rounded-lg font-black"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Nombre completo:</label>
+              <input
+                required
+                value={clienteEditandoModal.nombre}
+                onChange={(e) =>
+                  setClienteEditandoModal({ ...clienteEditandoModal, nombre: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-zinc-400 font-bold block mb-1">WhatsApp / Celular:</label>
+                <input
+                  required
+                  value={clienteEditandoModal.whatsapp}
+                  onChange={(e) =>
+                    setClienteEditandoModal({ ...clienteEditandoModal, whatsapp: e.target.value })
+                  }
+                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+                />
+              </div>
+              <div>
+                <label className="text-zinc-400 font-bold block mb-1">Talla habitual:</label>
+                <input
+                  value={clienteEditandoModal.talla_preferida}
+                  onChange={(e) =>
+                    setClienteEditandoModal({
+                      ...clienteEditandoModal,
+                      talla_preferida: e.target.value.toUpperCase(),
+                    })
+                  }
+                  className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Correo electrónico:</label>
+              <input
+                type="email"
+                value={clienteEditandoModal.email || ""}
+                onChange={(e) =>
+                  setClienteEditandoModal({ ...clienteEditandoModal, email: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+              />
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Ciudad:</label>
+              <input
+                value={clienteEditandoModal.ciudad}
+                onChange={(e) =>
+                  setClienteEditandoModal({ ...clienteEditandoModal, ciudad: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+              />
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Dirección de entrega:</label>
+              <input
+                value={clienteEditandoModal.direccion || ""}
+                onChange={(e) =>
+                  setClienteEditandoModal({ ...clienteEditandoModal, direccion: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+              />
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Notas y preferencias:</label>
+              <textarea
+                rows={2}
+                value={clienteEditandoModal.notas || ""}
+                onChange={(e) =>
+                  setClienteEditandoModal({ ...clienteEditandoModal, notas: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+              />
+            </div>
+
+            <div className="flex gap-2 justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setClienteEditandoModal(null)}
+                className="bg-zinc-800 px-4 py-2 rounded-lg font-bold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={guardandoCliente}
+                className="bg-purple-600 hover:bg-purple-500 text-white px-4 py-2 rounded-lg font-extrabold uppercase"
+              >
+                {guardandoCliente ? "Guardando..." : "Guardar Cambios"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL ASCENSO / EDICIÓN DE CARGO EQUIPO STAFF */}
+      {staffEditandoModal && (
+        <div
+          onClick={() => setStaffEditandoModal(null)}
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={guardarAscensoOEdicionStaff}
+            className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 text-xs shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div>
+                <span className="text-[10px] font-black uppercase text-purple-400">
+                  Gestión de Talento • {staffEditandoModal.id}
+                </span>
+                <h3 className="text-base font-black uppercase">🚀 Ascender o Editar Cargo</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStaffEditandoModal(null)}
+                className="bg-zinc-800 w-7 h-7 rounded-lg font-black"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="bg-emerald-950/30 border border-emerald-500/30 rounded-xl p-3 text-[11px] text-emerald-200">
+              ✅ Al cambiar el cargo o ascender a <strong>{staffEditandoModal.nombre}</strong>,
+              todas sus facturas y trayectoria comercial permanecen vinculadas intactas.
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Nombre del integrante:</label>
+              <input
+                required
+                value={staffEditandoModal.nombre}
+                onChange={(e) =>
+                  setStaffEditandoModal({ ...staffEditandoModal, nombre: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 font-bold"
+              />
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">
+                Nuevo Cargo / Título (Ej: Supervisor de Tienda, Gerente Comercial):
+              </label>
+              <input
+                required
+                value={staffEditandoModal.cargo || ""}
+                onChange={(e) =>
+                  setStaffEditandoModal({ ...staffEditandoModal, cargo: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2"
+              />
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">
+                Nivel de permisos en el sistema:
+              </label>
+              <select
+                value={staffEditandoModal.rol}
+                onChange={(e) =>
+                  setStaffEditandoModal({ ...staffEditandoModal, rol: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-purple-500/50 rounded-lg px-3 py-2 font-bold"
+              >
+                <option value="VENDEDOR">🛍️ VENDEDOR (Ventas, Clientes y Pedidos)</option>
+                <option value="ADMIN">👑 ADMINISTRADOR (Acceso Total al Sistema)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="text-zinc-400 font-bold block mb-1">Token de acceso:</label>
+              <input
+                required
+                value={staffEditandoModal.token_acceso}
+                onChange={(e) =>
+                  setStaffEditandoModal({ ...staffEditandoModal, token_acceso: e.target.value })
+                }
+                className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 font-mono"
+              />
+            </div>
+
+            <div className="flex gap-2 justify-end pt-2">
+              <button
+                type="button"
+                onClick={() => setStaffEditandoModal(null)}
+                className="bg-zinc-800 px-4 py-2 rounded-lg font-bold"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                className="bg-purple-600 hover:bg-purple-500 text-white px-4 py-2 rounded-lg font-extrabold uppercase"
+              >
+                Confirmar Actualización
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL ANULACIÓN */}
       {facturaAnularModal && (
-        <div className="fixed inset-0 z-50 bg-black/85 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
           <form
             onSubmit={confirmarAnulacionFactura}
             className="bg-[#141418] border border-rose-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 text-xs"
           >
             <h3 className="text-base font-black uppercase text-rose-400">
-              Anular Factura {facturaAnularModal}
+              ❌ Anular Factura {facturaAnularModal}
             </h3>
             <p className="text-zinc-400">
-              Al anular esta factura, las prendas volverán automáticamente al inventario disponible.
+              Al anular la factura, el inventario de las prendas se reintegrará automáticamente.
             </p>
             <textarea
               required
               rows={3}
-              placeholder="Escribe el motivo de anulación..."
+              placeholder="Escribe el motivo obligatorio de anulación..."
               value={motivoAnulacion}
               onChange={(e) => setMotivoAnulacion(e.target.value)}
-              className="w-full bg-zinc-900 border border-zinc-700 rounded-lg p-3"
+              className="w-full bg-zinc-900 border border-zinc-700 rounded-xl p-3"
             />
             <div className="flex gap-2 justify-end">
               <button
@@ -3453,7 +5929,7 @@ export default function UrbanStreetAdminPanel() {
               </button>
               <button
                 type="submit"
-                className="bg-rose-600 px-4 py-2 rounded-lg font-extrabold uppercase"
+                className="bg-rose-600 hover:bg-rose-500 text-white px-4 py-2 rounded-lg font-extrabold uppercase"
               >
                 Confirmar Anulación
               </button>
