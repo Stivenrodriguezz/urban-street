@@ -1,6 +1,27 @@
 "use client";
 import React, { useEffect, useState } from "react";
 
+function clasificarPago(estado: string) {
+  const valor = (estado || "").trim().toUpperCase();
+  if (/^ANULAD[AO]$/.test(valor)) return "anulada";
+  if (valor.startsWith("RECHAZAD")) return "rechazada";
+  if (["APROBADO","PAGADO","PAGADO_WOMPI","PAGADO_ONLINE","PAGADO_TRANSFERENCIA"].includes(valor)) return "pagada";
+  if (valor === "CONFIRMADO_CONTRAENTREGA" || valor.startsWith("PENDIENTE")) return "pendiente";
+  return "revisar";
+}
+
+function disponibilidad(p: Producto, color: string, talla: string) {
+  if (!p.activo) return 0;
+  const total = Number(p.tallas_stock?.[talla] ?? 0);
+  const matriz = p.colores_stock || p.stock_por_color_talla;
+  const n = p.colores?.length ? Math.min(total, Number(matriz?.[color]?.[talla] ?? 0)) : total;
+  return Number.isSafeInteger(n) && n > 0 ? n : 0;
+}
+
+function primeraTallaConStock(p: Producto, color: string) {
+  return Object.keys(p.tallas_stock || {}).find(t => disponibilidad(p,color,t)>0) || "";
+}
+
 interface Producto {
   id: string;
   nombre: string;
@@ -293,7 +314,7 @@ function calcularTarifaDomicilioEstimada(
   if (
     regla?.activa &&
     regla.envio_gratis_desde_cop > 0 &&
-    subtotalNeto >= regla.envio_gratis_desde_cop
+    subtotalNeto >= regla.envio_gratis_desde_cop && !tipoEntrega.toLowerCase().includes("express")
   ) {
     return 0;
   }
@@ -731,9 +752,9 @@ function imprimirReporteDashboardPDF(metricas: {
 
   <div class="kpis">
     <div class="kpi highlight">
-      <span>Total de Ventas (Ingresos Totales)</span>
+      <span>Total facturado</span>
       <strong>$${metricas.totalVentasCop.toLocaleString("es-CO")} COP</strong>
-      <small>Confirmado: $${metricas.ingresosConfirmados.toLocaleString("es-CO")} | Pendiente: $${metricas.ingresosPendientes.toLocaleString("es-CO")}</small>
+      <small>Recaudado: $${metricas.ingresosConfirmados.toLocaleString("es-CO")} | Pendiente: $${metricas.ingresosPendientes.toLocaleString("es-CO")}</small>
     </div>
     <div class="kpi">
       <span>Total Ventas con Domicilio</span>
@@ -741,7 +762,7 @@ function imprimirReporteDashboardPDF(metricas: {
       <small>${metricas.cantVentasConDomicilio} pedido(s) con envío cobrado</small>
     </div>
     <div class="kpi">
-      <span>Ingresos Solo Domicilio</span>
+      <span>Domicilios facturados</span>
       <strong>$${metricas.ingresosDomicilios.toLocaleString("es-CO")} COP</strong>
       <small>Neto solo prendas: $${metricas.ingresosSoloPrendas.toLocaleString("es-CO")}</small>
     </div>
@@ -986,7 +1007,7 @@ async function sincronizarFacturaSupabaseDirecto(
           transportadora: fac.transportadora ?? null,
           numero_guia: fac.numero_guia ?? null,
           comprobante_url: fac.comprobante_url ?? null,
-          estado_pago: fac.estado_pago || null,
+          // Adjuntar un archivo no confirma el recaudo.
         }),
       }
     );
@@ -1099,6 +1120,33 @@ export default function UrbanStreetAdminPanel() {
   const [staffRol, setStaffRol] = useState<"VENDEDOR" | "ADMIN">("VENDEDOR");
   const [staffToken, setStaffToken] = useState("");
   const [staffEditandoModal, setStaffEditandoModal] = useState<UsuarioStaff | null>(null);
+
+  const enviando = React.useRef(false);
+  const publicando = React.useRef(false);
+  const [guardandoVenta, setGuardandoVenta] = useState(false);
+  const [guardandoProducto, setGuardandoProducto] = useState(false);
+  const [avisoOrden, setAvisoOrden] = useState("");
+  const [servidor, setServidor] = useState("Comprobando conexión…");
+  const comprobarServidor = React.useCallback(async () => {
+    const controlador = new AbortController();
+    const limite = window.setTimeout(() => controlador.abort(), 20000);
+    try {
+      const r = await fetch(API_URL + "/api/health", {cache:"no-store",signal:controlador.signal});
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const datos = await r.json();
+      const version = datos.version_backend || "versión sin identificar";
+      const listo = datos.status === "ok" && datos.supabase_configurado === true &&
+        version === "urban-sin-semillas-01";
+      setServidor((listo ? "Versión verificada · " : "Revisa el backend · ") + version);
+      return listo;
+    } catch {
+      setServidor("Sin respuesta del backend");
+      return false;
+    } finally { window.clearTimeout(limite); }
+  }, []);
+  useEffect(() => {
+    if (usuarioActual) void comprobarServidor();
+  }, [usuarioActual, comprobarServidor]);
 
   // Venta Asistida WhatsApp / POS
   const [ventaItems, setVentaItems] = useState<
@@ -1474,12 +1522,14 @@ export default function UrbanStreetAdminPanel() {
   };
 
   const inicializarSelectoresVenta = (listaP: Producto[]) => {
-    if (listaP.length > 0 && !selProdId) {
-      const primero = listaP[0];
+    const activos = listaP.filter(p=>p.activo);
+    if (!activos.length) { setSelProdId(""); setSelColor(""); setSelTalla(""); return; }
+    if (!activos.some(p=>p.id===selProdId)) {
+      const primero = activos[0];
       setSelProdId(primero.id);
-      const primerColor = primero.colores?.[0] || "Negro Carbón";
+      const primerColor = primero.colores?.[0] || "";
       setSelColor(primerColor);
-      const primeraTalla = Object.keys(primero.tallas_stock)[0] || "M";
+      const primeraTalla = primeraTallaConStock(primero,primerColor);
       setSelTalla(primeraTalla);
     }
   };
@@ -1574,11 +1624,23 @@ export default function UrbanStreetAdminPanel() {
       mostrarAviso("⚠️ Ingresa un precio válido en COP.");
       return;
     }
-    const precioDescNum = prodPrecioDesc.trim() ? parseInt(prodPrecioDesc, 10) : null;
+    if (publicando.current || subiendoMediaProd) return;
+    const precioDescNum = prodPrecioDesc.trim() ? Number(prodPrecioDesc) : null;
+    if (!Number.isSafeInteger(Number(prodPrecio)) || Number(prodPrecio)!==precioNum ||
+        (precioDescNum!==null && (!Number.isSafeInteger(precioDescNum) || precioDescNum<0 || precioDescNum>precioNum))) {
+      mostrarAviso("Revisa los precios en pesos enteros. La oferta no puede superar el precio de lista.");
+      return;
+    }
     const fotoPortada = prodImagenes[0] || "";
     const tallasFinales = consolidarTallasDesdeMatriz(matrizStockForm, Object.keys(tallasForm));
 
+    publicando.current = true;
+    setGuardandoProducto(true);
     try {
+      if (!(await comprobarServidor())) {
+        mostrarAviso("No se publicó la prenda. Verifica la versión del servidor.");
+        return;
+      }
       const res = await fetch(`${API_URL}/api/admin/productos`, {
         method: "POST",
         headers: {
@@ -1623,7 +1685,10 @@ export default function UrbanStreetAdminPanel() {
         mostrarAviso(`⚠️ ${await res.text()}`);
       }
     } catch {
-      mostrarAviso("⚠️ Error de conexión al publicar la prenda.");
+      mostrarAviso("No se pudo verificar la publicación. Revisa el catálogo antes de repetir.");
+    } finally {
+      publicando.current = false;
+      setGuardandoProducto(false);
     }
   };
 
@@ -2034,7 +2099,7 @@ export default function UrbanStreetAdminPanel() {
       const facActualizada: FacturaAutomatica = {
         ...fac,
         comprobante_url: subida.url,
-        estado_pago: fac.estado_pago.includes("PENDIENTE") ? "PAGADO" : fac.estado_pago,
+        estado_pago: fac.estado_pago,
       };
 
       const sync = await sincronizarFacturaSupabaseDirecto(facActualizada, tokenActivo);
@@ -2127,9 +2192,16 @@ export default function UrbanStreetAdminPanel() {
   };
 
   const agregarItemVentaAsistida = () => {
-    if (!selProdId || !selTalla) return;
+    if (!selProdId || !selTalla || enviando.current) return;
     const prod = productos.find((x) => x.id === selProdId);
     const colorEfectivo = selColor || prod?.colores?.[0] || "";
+    if (!prod || !prod.activo) return mostrarAviso("Selecciona un producto activo.");
+    const libres = disponibilidad(prod,colorEfectivo,selTalla);
+    const enCarrito = ventaItems.find(it=>it.producto_id===selProdId && it.talla===selTalla && it.color===colorEfectivo)?.cantidad || 0;
+    if (!Number.isSafeInteger(selCant) || selCant<1 || enCarrito+selCant>libres) {
+      mostrarAviso(`Disponibles: ${libres}. Ya en la venta: ${enCarrito}.`);
+      return;
+    }
     setVentaItems((prev) => {
       const idx = prev.findIndex(
         (x) =>
@@ -2161,12 +2233,11 @@ export default function UrbanStreetAdminPanel() {
 
   const descuentoCalculadoVenta = (() => {
     if (!reglaDescuento?.activa || subtotalPrendasVenta <= 0) return 0;
-    if (totalPrendasVenta < (reglaDescuento.cantidad_minima_prendas || 2)) return 0;
-    if (subtotalPrendasVenta < (reglaDescuento.monto_minimo_cop || 0)) return 0;
-    if (reglaDescuento.tipo_descuento === "PORCENTAJE") {
-      return Math.round((subtotalPrendasVenta * reglaDescuento.valor_descuento) / 100);
-    }
-    return Math.min(subtotalPrendasVenta, reglaDescuento.valor_descuento);
+    if (totalPrendasVenta < reglaDescuento.cantidad_minima_prendas &&
+        subtotalPrendasVenta < reglaDescuento.monto_minimo_cop) return 0;
+    return reglaDescuento.tipo_descuento === "MONTO_FIJO"
+      ? Math.min(subtotalPrendasVenta, reglaDescuento.valor_descuento)
+      : Math.floor(subtotalPrendasVenta * reglaDescuento.valor_descuento / 100);
   })();
 
   const subtotalConDescuentoVenta = Math.max(0, subtotalPrendasVenta - descuentoCalculadoVenta);
@@ -2197,6 +2268,14 @@ export default function UrbanStreetAdminPanel() {
       return;
     }
 
+    if (enviando.current || subiendoComprobante) return;
+    for (const it of ventaItems) {
+      const prod = productos.find(p=>p.id===it.producto_id);
+      if (!prod || it.cantidad > disponibilidad(prod,it.color,it.talla)) {
+        mostrarAviso("Revisa el inventario de " + (prod?.nombre || it.producto_id) + " en talla " + it.talla);
+        return;
+      }
+    }
     const itemsDetalladosLocales: ItemFactura[] = ventaItems.map((it) => {
       const p = productos.find((x) => x.id === it.producto_id);
       return {
@@ -2210,7 +2289,15 @@ export default function UrbanStreetAdminPanel() {
       };
     });
 
+    enviando.current = true;
+    setGuardandoVenta(true);
+    setAvisoOrden("");
+    let confirmada = "";
     try {
+      if (!(await comprobarServidor())) {
+        setAvisoOrden("No se envió el pedido. Revisa la versión y la conexión del servidor.");
+        return;
+      }
       const res = await fetch(`${API_URL}/api/orden`, {
         method: "POST",
         headers: {
@@ -2256,12 +2343,12 @@ export default function UrbanStreetAdminPanel() {
       }
 
       const facBackend = respuesta as FacturaAutomatica | null;
-      if (!facBackend?.numero_factura?.trim()) {
-        mostrarAviso(
-          "⚠️ El servidor respondió sin un número de factura. No se creó una factura local ni se limpió el carrito. Verifica el backend."
-        );
+      if (res.status !== 201 || !facBackend?.numero_factura?.trim() ||
+          !facBackend.estado_pago || !Number.isFinite(facBackend.total_pagado_cop)) {
+        setAvisoOrden("Respuesta inesperada (HTTP " + res.status + "). Comprueba Pedidos y Supabase antes de repetir la venta.");
         return;
       }
+      confirmada = facBackend.numero_factura;
 
       // El backend calcula precios/descuentos, descuenta el inventario y persiste factura
       // y cliente. El navegador solo presenta la respuesta ya confirmada.
@@ -2275,7 +2362,7 @@ export default function UrbanStreetAdminPanel() {
         descuento_aplicado_cop: Number(facBackend.descuento_aplicado_cop ?? descuentoCalculadoVenta),
         valor_domicilio_cop: Number(facBackend.valor_domicilio_cop ?? domicilioFinalVenta),
         total_pagado_cop: Number(facBackend.total_pagado_cop ?? totalFinalVenta),
-        estado_pago: facBackend.estado_pago || "PAGADO",
+        estado_pago: facBackend.estado_pago,
         despachado: Boolean(facBackend.despachado),
         estado_envio: facBackend.estado_envio || "POR_DESPACHAR",
         transportadora: facBackend.transportadora ?? null,
@@ -2288,7 +2375,7 @@ export default function UrbanStreetAdminPanel() {
         facCompleta,
         ...prev.filter((p) => p.numero_factura !== facCompleta.numero_factura),
       ]);
-      imprimirFacturaPDF(facCompleta, vClienteEmail);
+      setAvisoOrden("Factura registrada · " + confirmada);
       mostrarAviso(
         `👑 Factura ${facCompleta.numero_factura} confirmada y guardada. Total: $${facCompleta.total_pagado_cop.toLocaleString("es-CO")} COP.`
       );
@@ -2302,11 +2389,15 @@ export default function UrbanStreetAdminPanel() {
       setVComprobanteUrl("");
       setVComprobanteNombre("");
       setVDomicilioManual("");
+      try { imprimirFacturaPDF(facCompleta, vClienteEmail); }
+      catch { setAvisoOrden("Factura " + confirmada + " registrada. Imprímela desde Pedidos."); }
       await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
-    } catch (error) {
-      mostrarAviso(
-        `⚠️ Error de conexión al registrar la venta. El carrito se conserva: ${error instanceof Error ? error.message : String(error)}`
-      );
+    } catch {
+      setAvisoOrden(confirmada ? "Factura " + confirmada + " registrada. Actualiza el panel." :
+        "Conexión interrumpida. Comprueba Pedidos y Supabase antes de repetir esta venta.");
+    } finally {
+      enviando.current = false;
+      setGuardandoVenta(false);
     }
   };
 
@@ -2584,15 +2675,11 @@ export default function UrbanStreetAdminPanel() {
     return true;
   });
 
-  const facturasAnuladasDash = facturasFiltradasDash.filter((f) => f.estado_pago === "ANULADA");
-  const facturasValidasDash = facturasFiltradasDash.filter((f) => f.estado_pago !== "ANULADA");
-
-  const facturasPagadasDash = facturasValidasDash.filter(
-    (f) => !f.estado_pago.toUpperCase().includes("PENDIENTE")
-  );
-  const facturasPendientesDash = facturasValidasDash.filter((f) =>
-    f.estado_pago.toUpperCase().includes("PENDIENTE")
-  );
+  const facturasAnuladasDash = facturasFiltradasDash.filter(f=>clasificarPago(f.estado_pago)==="anulada");
+  const facturasValidasDash = facturasFiltradasDash.filter(f=>!["anulada","rechazada"].includes(clasificarPago(f.estado_pago)));
+  const facturasPagadasDash = facturasValidasDash.filter(f=>clasificarPago(f.estado_pago)==="pagada");
+  const facturasPendientesDash = facturasValidasDash.filter(f=>clasificarPago(f.estado_pago)==="pendiente");
+  const porRevisar = facturasValidasDash.filter(f=>clasificarPago(f.estado_pago)==="revisar");
 
   // Total de ventas (todas las ventas válidas en el filtro)
   const totalVentasCopDash = facturasValidasDash.reduce(
@@ -2957,46 +3044,23 @@ export default function UrbanStreetAdminPanel() {
               </div>
             </div>
 
-            {/* BLOQUE INGRESOS DISCRIMINADOS */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div className="bg-[#121216] border border-purple-500/50 rounded-2xl p-5">
-                <span className="text-[11px] font-bold text-zinc-400 uppercase">
-                  Total de Ventas
-                </span>
-                <p className="text-2xl sm:text-3xl font-black text-purple-400 mt-1">
-                  ${totalVentasCopDash.toLocaleString("es-CO")}
-                </p>
-                <span className="text-[11px] text-emerald-400 font-bold block mt-0.5">
-                  Confirmado: ${ingresosConfirmadosDash.toLocaleString("es-CO")} • Pendiente: $
-                  {ingresosPendientesDash.toLocaleString("es-CO")}
-                </span>
-              </div>
-
-              <div className="bg-[#121216] border border-emerald-500/40 rounded-2xl p-5">
-                <span className="text-[11px] font-bold text-zinc-400 uppercase">
-                  Total Venta con Domicilio
-                </span>
-                <p className="text-2xl sm:text-3xl font-black text-emerald-400 mt-1">
-                  ${totalVentaConDomicilioDash.toLocaleString("es-CO")}
-                </p>
-                <span className="text-[11px] text-zinc-400 block mt-0.5">
-                  {ventasConDomicilioDash.length} pedido(s) con envío • Neto solo prendas: $
-                  {ingresosSoloPrendasDash.toLocaleString("es-CO")}
-                </span>
-              </div>
-
-              <div className="bg-[#121216] border border-sky-500/40 rounded-2xl p-5">
-                <span className="text-[11px] font-bold text-zinc-400 uppercase">
-                  Ingresos Solo Domicilio
-                </span>
-                <p className="text-2xl sm:text-3xl font-black text-sky-400 mt-1">
-                  ${ingresosDomiciliosDash.toLocaleString("es-CO")}
-                </p>
-                <span className="text-[11px] text-zinc-400 block mt-0.5">
-                  Recaudo exclusivo por tarifas de envío
-                </span>
-              </div>
-            </div>
+            <section aria-label="Resumen financiero" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+              {([
+                ["Total facturado",totalVentasCopDash,"Prendas netas y domicilios","text-purple-300"],
+                ["Solo prendas",ingresosSoloPrendasDash,"Después de descuentos, sin envío","text-white"],
+                ["Solo domicilios",ingresosDomiciliosDash,"Tarifas de envío facturadas","text-sky-300"],
+                ["Recaudado",ingresosConfirmadosDash,`${facturasPagadasDash.length} facturas pagadas`,"text-emerald-300"],
+                ["Pendiente de cobro",ingresosPendientesDash,"Incluye contraentregas sin recaudo","text-amber-300"],
+                ["Pedidos con domicilio",totalVentaConDomicilioDash,`${ventasConDomicilioDash.length} pedidos con tarifa de envío`,"text-zinc-200"]
+              ] as const).map(([titulo,valor,nota,color])=>(
+                <article key={titulo} className="bg-[#121216] rounded-2xl border border-zinc-800 p-5">
+                  <h3 className="uppercase text-[11px] tracking-wider text-zinc-400 font-bold">{titulo}</h3>
+                  <p className={`text-2xl font-black my-1 tabular-nums ${color}`}>${valor.toLocaleString("es-CO")}</p>
+                  <p className="text-xs text-zinc-400">{nota}</p>
+                </article>
+              ))}
+              {porRevisar.length>0 && <p className="col-span-full text-amber-300 text-xs">{porRevisar.length} facturas con estado por revisar. Se incluyen solo en el total facturado y su desglose.</p>}
+            </section>
 
             {/* BLOQUE CANTIDAD DE VENTAS, TICKET Y FACTURAS ANULADAS */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -3143,7 +3207,7 @@ export default function UrbanStreetAdminPanel() {
                             className={`font-black px-2 py-0.5 rounded ${
                               f.estado_pago === "ANULADA"
                                 ? "bg-rose-600/30 text-rose-300"
-                                : f.estado_pago.includes("PENDIENTE")
+                                : clasificarPago(f.estado_pago) !== "pagada"
                                 ? "bg-amber-500/20 text-amber-300"
                                 : "bg-emerald-600/20 text-emerald-300"
                             }`}
@@ -3298,6 +3362,12 @@ export default function UrbanStreetAdminPanel() {
               </h2>
             </div>
 
+            <div className="flex flex-wrap justify-between items-center gap-2 border border-zinc-700 rounded-xl p-3 text-xs">
+              <div role="status"><strong className="block text-purple-200">{servidor}</strong><span className="text-zinc-400 break-all">{API_URL}</span></div>
+              <button type="button" onClick={()=>void comprobarServidor()} className="text-purple-300 font-bold">Verificar conexión</button>
+            </div>
+            {!productos.some(p=>p.activo) && <p className="text-amber-300 text-sm">No hay productos activos. Registra una prenda real en Inventario para iniciar la venta.</p>}
+            <fieldset disabled={guardandoVenta} className="min-w-0 space-y-5">
             {clientesLista.length > 0 && (
               <div className="bg-purple-950/30 border border-purple-500/30 rounded-xl p-3.5 space-y-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3384,15 +3454,17 @@ export default function UrbanStreetAdminPanel() {
                     setSelProdId(pid);
                     const p = productos.find((x) => x.id === pid);
                     if (p) {
-                      setSelColor(p.colores?.[0] || "Negro Carbón");
-                      setSelTalla(Object.keys(p.tallas_stock)[0] || "M");
+                      const color=p.colores?.[0] || "";
+                      setSelColor(color);
+                      setSelTalla(primeraTallaConStock(p,color));
+                      setSelCant(1);
                     }
                   }}
                   className={`${
                     coloresProdVenta.length > 0 ? "sm:col-span-4" : "sm:col-span-6"
                   } bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs`}
                 >
-                  {productos.map((p) => (
+                  {productos.filter(p=>p.activo).map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.nombre} (${(p.precio_descuento ?? p.precio).toLocaleString("es-CO")})
                     </option>
@@ -3402,7 +3474,12 @@ export default function UrbanStreetAdminPanel() {
                 {coloresProdVenta.length > 0 && (
                   <select
                     value={selColor}
-                    onChange={(e) => setSelColor(e.target.value)}
+                    onChange={(e) => {
+                      const color=e.target.value;
+                      setSelColor(color);
+                      setSelTalla(productoSeleccionadoVenta ? primeraTallaConStock(productoSeleccionadoVenta,color) : "");
+                      setSelCant(1);
+                    }}
                     className="sm:col-span-3 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs"
                   >
                     {coloresProdVenta.map((col) => (
@@ -3420,8 +3497,9 @@ export default function UrbanStreetAdminPanel() {
                     coloresProdVenta.length > 0 ? "sm:col-span-2" : "sm:col-span-3"
                   } bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-2 text-xs`}
                 >
+                  {!selTalla && <option value="">Sin stock</option>}
                   {Object.entries(tallasDisponiblesVenta).map(([t, st]) => (
-                    <option key={t} value={t}>
+                    <option key={t} value={t} disabled={st<=0}>
                       {t} ({st})
                     </option>
                   ))}
@@ -3437,7 +3515,7 @@ export default function UrbanStreetAdminPanel() {
 
                 <button
                   type="button"
-                  onClick={agregarItemVentaAsistida}
+                  onClick={agregarItemVentaAsistida} disabled={!selTalla || !productoSeleccionadoVenta?.activo}
                   className="sm:col-span-2 bg-purple-600 hover:bg-purple-500 text-xs font-extrabold uppercase rounded-lg py-2"
                 >
                   + Añadir
@@ -3684,11 +3762,13 @@ export default function UrbanStreetAdminPanel() {
 
             <button
               type="submit"
-              disabled={subiendoComprobante}
-              className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3.5 rounded-xl text-xs shadow-lg shadow-purple-700/30"
+              disabled={guardandoVenta || subiendoComprobante || !ventaItems.length}
+              className="disabled:opacity-50 w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3.5 rounded-xl text-xs shadow-lg shadow-purple-700/30"
             >
-              Generar factura
+              {guardandoVenta ? "Verificando y guardando…" : "Generar factura"}
             </button>
+            </fieldset>
+            {avisoOrden && <p role="status" className="text-sm rounded-lg border border-zinc-700 p-3">{avisoOrden}</p>}
           </form>
         )}
 
@@ -4414,10 +4494,10 @@ export default function UrbanStreetAdminPanel() {
 
               <button
                 type="submit"
-                disabled={subiendoMediaProd}
+                disabled={subiendoMediaProd || guardandoProducto}
                 className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3 rounded-xl text-xs"
               >
-                Publicar Prenda en Tienda ({totalUnidadesNuevaPrenda} unid.) →
+                {guardandoProducto ? "Guardando producto…" : `Publicar prenda en tienda (${totalUnidadesNuevaPrenda} unid.) →`}
               </button>
             </form>
 
@@ -5131,7 +5211,7 @@ export default function UrbanStreetAdminPanel() {
                     className={`font-black px-2 py-0.5 rounded ${
                       pedidoSeleccionadoModal.estado_pago === "ANULADA"
                         ? "bg-rose-600/30 text-rose-300"
-                        : pedidoSeleccionadoModal.estado_pago.includes("PENDIENTE")
+                        : clasificarPago(pedidoSeleccionadoModal.estado_pago) !== "pagada"
                         ? "bg-amber-500/20 text-amber-300"
                         : "bg-emerald-600/20 text-emerald-300"
                     }`}

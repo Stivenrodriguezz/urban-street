@@ -19,6 +19,7 @@ interface Producto {
   ultimas_unidades: boolean;
   tallas_stock: Record<string, number>;
   colores?: (string | ColorProducto)[];
+  colores_stock?: Record<string, Record<string, number>>;
   stock_por_color_talla?: Record<string, Record<string, number>>;
   imagen_url: string;
   imagenes?: string[];
@@ -90,6 +91,7 @@ interface ItemCarrito {
   cantidad: number;
   precioUnitario: number;
   reservaId?: string;
+  venceEn?: number;
 }
 
 interface MensajeChat {
@@ -100,6 +102,7 @@ interface MensajeChat {
   tallaJean?: string;
 }
 
+const WOMPI_ACTIVO = process.env.NEXT_PUBLIC_WOMPI_ACTIVO === "true";
 const RAW_API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080")
   .trim()
   .replace(/\/+$/, "");
@@ -208,21 +211,57 @@ function obtenerColoresProducto(prod: Producto): { nombre: string; hex: string }
 }
 
 function obtenerMapaTallasPorColor(prod: Producto, colorNombre: string): Record<string, number> {
-  const porColor = prod.stock_por_color_talla;
-  if (porColor && typeof porColor === "object") {
-    const keyExacta = Object.keys(porColor).find(
-      (k) => k.toLowerCase() === colorNombre.toLowerCase()
-    );
-    if (keyExacta && porColor[keyExacta] && typeof porColor[keyExacta] === "object") {
-      return porColor[keyExacta];
-    }
-    const coloresLista = obtenerColoresProducto(prod);
-    if (coloresLista.length === 1 && Object.keys(porColor).length === 1) {
-      const unicaKey = Object.keys(porColor)[0];
-      if (porColor[unicaKey]) return porColor[unicaKey];
-    }
+  const mapa = prod.colores_stock ?? prod.stock_por_color_talla ?? {};
+  const clave = Object.keys(mapa).find(k => k.toLowerCase()===colorNombre.toLowerCase());
+  if (!clave) return Object.keys(mapa).length || prod.colores?.length ? {} : prod.tallas_stock;
+  const resultado: Record<string,number> = {};
+  for (const [talla,n] of Object.entries(mapa[clave])) {
+    resultado[talla] = Math.max(0, Math.min(n,prod.tallas_stock[talla] ?? 0));
   }
-  return prod.tallas_stock || {};
+  return resultado;
+}
+
+function reservaVigente(i: ItemCarrito, ahora: number) {
+  return !!i.reservaId && Number.isFinite(i.venceEn) && (i.venceEn ?? 0)>ahora;
+}
+
+function lineaOrden(i: ItemCarrito) {
+  return {producto_id:i.producto.id, talla:i.talla, color:i.color, cantidad:i.cantidad,
+    ...(i.reservaId ? {reserva_id:i.reservaId} : {})};
+}
+
+function normalizarCatalogo(lista: Producto[]) {
+  return lista.filter(p=>p.activo).map(p=>({...p,stock_por_color_talla:p.colores_stock ?? p.stock_por_color_talla}));
+}
+
+function revisarBolsa(items:ItemCarrito[], lista:Producto[], ahora:number) {
+  const usados=new Map<string,number>();
+  for(const i of items) {
+    const p=lista.find(p=>p.id===i.producto.id && p.activo);
+    if(!p) return "Un producto dejó de estar disponible. Retíralo de tu bolsa.";
+    if(!Number.isSafeInteger(i.cantidad) || i.cantidad<1) return "Revisa las cantidades de tu bolsa.";
+    if(i.precioUnitario!==(p.precio_descuento ?? p.precio)) return "El precio cambió. Revisa el nuevo total antes de continuar.";
+    if(i.reservaId) {
+      if(!reservaVigente(i,ahora)) return "Una reserva venció. Retira esa línea y vuelve a elegir la prenda.";
+      continue;
+    }
+    const clave=JSON.stringify([p.id,i.color,i.talla]);
+    const n=(usados.get(clave)??0)+i.cantidad;
+    usados.set(clave,n);
+    if(n>(obtenerMapaTallasPorColor(p,i.color)[i.talla]??0))
+      return `Revisa las unidades de ${p.nombre} · ${i.color} · talla ${i.talla}.`;
+  }
+  return "";
+}
+
+function validarDestinoPago(url:string, factura:FacturaAutomatica) {
+  const destino=new URL(url);
+  if(destino.origin!=="https://checkout.wompi.co" ||
+    destino.searchParams.get("reference")!==factura.numero_factura ||
+    destino.searchParams.get("currency")!=="COP" ||
+    Number(destino.searchParams.get("amount-in-cents"))!==factura.total_pagado_cop*100)
+    throw new Error("Enlace de pago incompatible");
+  return destino.href;
 }
 
 function resolverUrlMedia(url?: string | null): string {
@@ -378,6 +417,17 @@ export default function UrbanStreetPlatform() {
   const [seleccionComboIds, setSeleccionComboIds] = useState<string[]>([]);
   const [carritoAbierto, setCarritoAbierto] = useState(false);
   const [carrito, setCarrito] = useState<ItemCarrito[]>([]);
+  const ordenEnCurso=React.useRef(false);
+  const reservaEnCurso=React.useRef(false);
+  const [procesando,setProcesando]=useState(false);
+  const [reservando,setReservando]=useState(false);
+  const [ahoraReserva,setAhoraReserva]=useState(0);
+  const coloresActuales = React.useRef(coloresSeleccionados);
+  useEffect(()=>{coloresActuales.current=coloresSeleccionados;},[coloresSeleccionados]);
+  const [cotizada,setCotizada]=useState(false);
+  const [errorTarifa,setErrorTarifa]=useState(false);
+  const [reintentoTarifa,setReintentoTarifa]=useState(0);
+  const [errorOrden,setErrorOrden]=useState("");
   const [carritoCargado, setCarritoCargado] = useState(false);
   const [cuponInput, setCuponInput] = useState("");
   const [notificacion, setNotificacion] = useState<string | null>(null);
@@ -414,13 +464,14 @@ export default function UrbanStreetPlatform() {
   const [direccion, setDireccion] = useState("");
   const [tipoEntrega, setTipoEntrega] = useState("Estándar Programado");
   const [fechaEntrega, setFechaEntrega] = useState("Mañana | 2:00 PM - 6:00 PM");
-  const [metodoPago, setMetodoPago] = useState("WOMPI");
+  const [metodoPago, setMetodoPago] = useState(WOMPI_ACTIVO ? "WOMPI" : "CONTRAENTREGA");
   const [cotizacionEnvio, setCotizacionEnvio] = useState({
     express_habilitado: true,
     valor_domicilio_cop: 9500,
     tiempo_estimado: "1 a 2 días hábiles (Bogotá D.C.)",
     nota_tarifa: "Tarifa urbana estándar garantizada en Bogotá D.C.",
   });
+  const [abriendoPago,setAbriendoPago]=useState(false);
   const [pasarelaPendiente, setPasarelaPendiente] = useState<FacturaAutomatica | null>(null);
   const [facturaFinal, setFacturaFinal] = useState<FacturaAutomatica | null>(null);
 
@@ -473,7 +524,7 @@ export default function UrbanStreetPlatform() {
       if (guardado) {
         const parsed = JSON.parse(guardado);
         if (Array.isArray(parsed)) {
-          const normalizado: ItemCarrito[] = parsed.map((item: ItemCarrito) => ({
+          const normalizado: ItemCarrito[] = parsed.filter(i=>i?.producto?.id && i.producto.tallas_stock && Number.isSafeInteger(i.cantidad) && i.cantidad>0 && typeof i.talla==="string").map((item: ItemCarrito) => ({
             ...item,
             color:
               item.color ||
@@ -500,6 +551,23 @@ export default function UrbanStreetPlatform() {
     }
   }, [carrito, carritoCargado]);
 
+  const conReservas=carrito.some(i=>!!i.reservaId);
+  useEffect(()=>{
+    if(!conReservas) return;
+    setAhoraReserva(Date.now());
+    const timer=window.setInterval(()=>setAhoraReserva(Date.now()),1000);
+    return ()=>window.clearInterval(timer);
+  },[conReservas]);
+
+  useEffect(()=>{
+    if(cargandoCatalogo || !carritoCargado) return;
+    setCarrito(prev=>prev.map(i=>{
+      const p=productos.find(p=>p.id===i.producto.id);
+      return p ? {...i,producto:p,precioUnitario:p.precio_descuento ?? p.precio} : i;
+    }));
+    setProductoZoomModal(prev=>prev ? productos.find(p=>p.id===prev.id) ?? null : null);
+  },[productos,carritoCargado,cargandoCatalogo]);
+
   const sincronizarConRust = async (intento = 1) => {
     try {
       const ts = Date.now();
@@ -514,7 +582,7 @@ export default function UrbanStreetPlatform() {
       ]);
 
       if (resProd.ok) {
-        const lista: Producto[] = await resProd.json();
+        const lista: Producto[] = normalizarCatalogo(await resProd.json());
         setProductos(lista);
 
         setColoresSeleccionados((prev) => {
@@ -537,7 +605,7 @@ export default function UrbanStreetPlatform() {
           lista.forEach((p) => {
             const cols = obtenerColoresProducto(p);
             const colActual =
-              coloresSeleccionados[p.id] ||
+              coloresActuales.current[p.id] ||
               cols.find((c) => obtenerStockPorColor(p, c.nombre) > 0)?.nombre ||
               cols[0]?.nombre ||
               "Único";
@@ -589,6 +657,9 @@ export default function UrbanStreetPlatform() {
   useEffect(() => {
     sincronizarConRust();
 
+    const refresco=window.setInterval(()=>{
+      if(document.visibilityState==="visible" && !ordenEnCurso.current) void sincronizarConRust();
+    },60000);
     const alVolverPestana = () => {
       if (document.visibilityState === "visible") {
         sincronizarConRust();
@@ -603,13 +674,16 @@ export default function UrbanStreetPlatform() {
     const wompiTxId = params.get("id");
     if (wompiTxId) {
       mostrarAviso("⏳ Verificando estado de tu pago con Wompi...");
-      fetch(`${API_URL}/api/pagos/wompi/verificar/${wompiTxId}`, { cache: "no-store" })
+      fetch(`${API_URL}/api/pagos/wompi/verificar/${encodeURIComponent(wompiTxId)}`, { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
         .then((fac: FacturaAutomatica | null) => {
-          if (fac) {
+          if (fac?.numero_factura && fac.estado_pago && Array.isArray(fac.items)) {
             setFacturaFinal(fac);
             sincronizarConRust();
-            window.history.replaceState({}, "", window.location.pathname);
+            if (!fac.estado_pago.startsWith("PENDIENTE")) {
+              params.delete("id");
+              window.history.replaceState({}, "", window.location.pathname + (params.toString() ? "?" + params.toString() : ""));
+            } else mostrarAviso("Pago pendiente de confirmación. Actualiza esta página para consultar de nuevo.");
           } else {
             mostrarAviso("⚠️ No pudimos validar el comprobante automáticamente. Contáctanos por WhatsApp.");
           }
@@ -620,6 +694,7 @@ export default function UrbanStreetPlatform() {
     }
 
     return () => {
+      window.clearInterval(refresco);
       document.removeEventListener("visibilitychange", alVolverPestana);
       window.removeEventListener("focus", alEnfocarVentana);
     };
@@ -649,6 +724,9 @@ export default function UrbanStreetPlatform() {
   }, [coleccion]);
 
   useEffect(() => {
+    let actual=true;
+    setCotizada(false);
+    setErrorTarifa(false);
     const timer = setTimeout(async () => {
       const esExpress = tipoEntrega.toLowerCase().includes("express");
       try {
@@ -659,6 +737,9 @@ export default function UrbanStreetPlatform() {
         });
         if (res.ok) {
           const data = await res.json();
+          if (!actual) return;
+          if (!Number.isSafeInteger(data.valor_domicilio_cop) || data.valor_domicilio_cop<0) throw new Error("Tarifa inválida");
+          setCotizada(!esExpress || !!data.express_habilitado);
           setCotizacionEnvio({
             express_habilitado: data.express_habilitado,
             valor_domicilio_cop: data.valor_domicilio_cop,
@@ -666,13 +747,11 @@ export default function UrbanStreetPlatform() {
             nota_tarifa: data.nota_tarifa,
           });
           if (!data.express_habilitado && esExpress) setTipoEntrega("Estándar Programado");
-        }
-      } catch (e) {
-        console.error(e);
-      }
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [pais, departamento, ciudad, direccion, tipoEntrega]);
+        } else if(actual) setErrorTarifa(true);
+      } catch { if(actual) setErrorTarifa(true); }
+    },250);
+    return ()=>{actual=false;clearTimeout(timer);};
+  },[pais,departamento,ciudad,direccion,tipoEntrega,reintentoTarifa]);
 
   // Autocompletar datos de cliente VIP desde Rust / Supabase
   const buscarClienteVipPorWhatsApp = async (whatsappInput: string, destino: "CHECKOUT" | "VIP") => {
@@ -784,9 +863,13 @@ export default function UrbanStreetPlatform() {
     );
     const precioUnitario = producto.precio_descuento ?? producto.precio;
 
+    if(carrito.some(i=>i.reservaId && i.producto.id===producto.id && i.talla===talla && i.color===color)){
+      mostrarAviso("Ya reservaste esta combinación. Termina tu compra o espera a que venza la reserva.");
+      return;
+    }
     setCarrito((prev) => {
       const idx = prev.findIndex(
-        (i) => i.producto.id === producto.id && i.talla === talla && i.color === color
+        (i) => !i.reservaId && i.producto.id === producto.id && i.talla === talla && i.color === color
       );
       if (idx > -1) {
         const copia = [...prev];
@@ -806,15 +889,15 @@ export default function UrbanStreetPlatform() {
     setCarrito((prev) => {
       const copia = [...prev];
       const item = copia[idx];
-      if (!item) return prev;
+      if (!item || item.reservaId) return prev;
       const mapa = obtenerMapaTallasPorColor(item.producto, item.color);
-      const stockMax = mapa[item.talla] ?? 99;
+      const stockMax = mapa[item.talla] ?? 0;
       const nueva = item.cantidad + delta;
       if (nueva <= 0) {
         copia.splice(idx, 1);
         return copia;
       }
-      if (nueva > stockMax) {
+      if (delta>0 && nueva > stockMax) {
         mostrarAviso(`⚠️ Solo quedan ${stockMax} unidades en ${item.color} • talla ${item.talla}.`);
         return prev;
       }
@@ -828,6 +911,14 @@ export default function UrbanStreetPlatform() {
     const talla = tallasSeleccionadas[producto.id];
     if (!talla) return;
     const cant = cantidadesSeleccionadas[producto.id] || 1;
+    if(reservaEnCurso.current || ordenEnCurso.current) return;
+    if(carrito.some(i=>i.producto.id===producto.id && i.color===color && i.talla===talla)){
+      mostrarAviso("Esta combinación ya está en tu bolsa. Revisa la cantidad antes de reservar.");
+      return;
+    }
+    reservaEnCurso.current=true;
+    setReservando(true);
+    const inicio=Date.now();
     try {
       const res = await fetch(`${API_URL}/api/reservar`, {
         method: "POST",
@@ -836,6 +927,8 @@ export default function UrbanStreetPlatform() {
       });
       if (res.ok) {
         const reserva = await res.json();
+        if(!reserva.reserva_id) throw new Error("Reserva sin identificador");
+        setAhoraReserva(Date.now());
         setCarrito((prev) => [
           ...prev,
           {
@@ -845,10 +938,11 @@ export default function UrbanStreetPlatform() {
             cantidad: cant,
             precioUnitario: producto.precio_descuento ?? producto.precio,
             reservaId: reserva.reserva_id,
+            venceEn: inicio + 600000,
           },
         ]);
         mostrarAviso(
-          `⏳ ¡De una! ${cant} unid. (${color} • talla ${talla}) separadas por 10 min (${reserva.reserva_id}).`
+          `⏳ ¡De una! ${cant} unid. (${color} • talla ${talla}) separadas por 10 min.`
         );
         setCarritoAbierto(true);
         sincronizarConRust();
@@ -856,7 +950,10 @@ export default function UrbanStreetPlatform() {
         mostrarAviso(`⚠️ ${await res.text()}`);
       }
     } catch {
-      mostrarAviso("⚠️ No se pudo conectar con el servidor para separar la prenda.");
+      mostrarAviso("No se pudo confirmar la reserva. Revisa la disponibilidad antes de repetir.");
+    } finally {
+      reservaEnCurso.current=false;
+      setReservando(false);
     }
   };
 
@@ -875,7 +972,7 @@ export default function UrbanStreetPlatform() {
     aplicaPromoCarrito && reglaDescuento
       ? reglaDescuento.tipo_descuento === "MONTO_FIJO"
         ? Math.min(reglaDescuento.valor_descuento, subtotalCarrito)
-        : Math.round((subtotalCarrito * reglaDescuento.valor_descuento) / 100)
+        : Math.floor((subtotalCarrito * reglaDescuento.valor_descuento) / 100)
       : 0;
   const envioEsGratis =
     reglaDescuento?.activa &&
@@ -885,20 +982,57 @@ export default function UrbanStreetPlatform() {
   const valorDomicilioFinal = envioEsGratis ? 0 : cotizacionEnvio.valor_domicilio_cop;
   const totalConEnvio = subtotalCarrito - descuentoCarrito + valorDomicilioFinal;
 
+  const problemaBolsa = carrito.length && !cargandoCatalogo
+    ? revisarBolsa(carrito,productos,ahoraReserva) : "";
+  const iniciarPago = async (factura:FacturaAutomatica) => {
+    if(abriendoPago) return;
+    setAbriendoPago(true);
+    try {
+      const res=await fetch(API_URL+"/api/pagos/wompi/iniciar",{
+        method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({numero_factura:factura.numero_factura})
+      });
+      if(!res.ok) throw new Error();
+      const data=await res.json();
+      if(data.modo_real!==true || !data.checkout_url) throw new Error();
+      window.location.assign(validarDestinoPago(data.checkout_url,factura));
+    } catch { setPasarelaPendiente(factura); }
+    finally { setAbriendoPago(false); }
+  };
+
   const procesarCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (carrito.length === 0) return;
+    if(!carrito.length || ordenEnCurso.current || !cotizada || reservaEnCurso.current) return;
+    ordenEnCurso.current=true;
+    setProcesando(true);
+    setErrorOrden("");
+    let enviada=false;
     try {
+      const [salud,catalogo,promos]=await Promise.all(
+        ["/api/health","/api/productos","/api/descuentos"].map(path=>fetch(API_URL+path,{cache:"no-store"}))
+      );
+      if(!salud.ok || !catalogo.ok || !promos.ok) throw new Error();
+      const backend=await salud.json();
+      if(backend.version_backend!=="urban-sin-semillas-01" || !backend.supabase_configurado){
+        setErrorOrden("La tienda está en mantenimiento. Tu bolsa se conserva.");
+        return;
+      }
+      const lista=normalizarCatalogo(await catalogo.json());
+      const promo: ReglaDescuento=await promos.json();
+      const problema=revisarBolsa(carrito,lista,Date.now());
+      setProductos(lista);
+      if(problema || JSON.stringify(promo)!==JSON.stringify(reglaDescuento)){
+        setReglaDescuento(promo);
+        setCheckoutAbierto(false);
+        mostrarAviso(problema || "Actualizamos las promociones. Revisa el total antes de confirmar.");
+        return;
+      }
+      enviada=true;
       const res = await fetch(`${API_URL}/api/orden`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          items: carrito.map((i) => ({
-            producto_id: i.producto.id,
-            talla: i.talla,
-            color: i.color,
-            cantidad: i.cantidad,
-          })),
+          items: [...carrito].sort((a,b)=>Number(!!b.reservaId)-Number(!!a.reservaId)).map(lineaOrden),
           cliente_nombre: clienteNombre,
           cliente_whatsapp: clienteWhatsapp,
           cliente_correo: clienteCorreo,
@@ -907,72 +1041,40 @@ export default function UrbanStreetPlatform() {
           ciudad,
           direccion_envio: direccion,
           tipo_entrega: tipoEntrega,
-          fecha_entrega_programada: fechaEntrega,
+          fecha_entrega_programada: tipoEntrega.includes("Express") ? "Hoy | Express" : fechaEntrega,
           canal: "WEB",
           metodo_pago: metodoPago,
           es_combo_outfit: Boolean(aplicaPromoCarrito),
           cupon_aplicado: cuponInput || null,
         }),
       });
-      if (res.ok) {
-        const factura: FacturaAutomatica = await res.json();
-        setCarrito([]);
-        setCheckoutAbierto(false);
-        setCarritoAbierto(false);
-        sincronizarConRust();
-        if (metodoPago === "CONTRAENTREGA") {
-          setFacturaFinal(factura);
-        } else if (metodoPago === "WOMPI") {
-          const resWompi = await fetch(`${API_URL}/api/pagos/wompi/iniciar`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ numero_factura: factura.numero_factura }),
-          });
-          if (resWompi.ok) {
-            const wompiData = await resWompi.json();
-            if (wompiData.modo_real && wompiData.checkout_url) {
-              window.location.href = wompiData.checkout_url;
-              return;
-            }
-          }
-          setPasarelaPendiente(factura);
-        } else {
-          setPasarelaPendiente(factura);
-        }
-      } else {
-        mostrarAviso(`⚠️ ${await res.text()}`);
+      if(!res.ok && res.status<500){
+        setErrorOrden(res.status===409 ? "La reserva cambió o venció. Revisa la bolsa antes de continuar." :
+          res.status===400 || res.status===404 ? "Revisa el producto, la talla y las unidades disponibles." :
+          "No se pudo registrar la orden. Revisa los datos de entrega.");
+        void sincronizarConRust();
+        return;
+      }
+      if(res.status!==201) throw new Error();
+      const factura:FacturaAutomatica=await res.json();
+      if(!factura.numero_factura || !factura.estado_pago || !Array.isArray(factura.items) ||
+         !Number.isSafeInteger(factura.total_pagado_cop)) throw new Error();
+      setCarrito([]);
+      try {localStorage.removeItem("urban_street_carrito_v1");} catch {}
+      setCheckoutAbierto(false);
+      setCarritoAbierto(false);
+      void sincronizarConRust();
+      if(metodoPago==="WOMPI" && factura.total_pagado_cop===totalConEnvio) await iniciarPago(factura);
+      else {
+        setFacturaFinal(factura);
+        if(factura.total_pagado_cop!==totalConEnvio) mostrarAviso("El total cambió. Comprueba el pedido con la tienda antes de pagar.");
       }
     } catch {
-      mostrarAviso("⚠️ Error de conexión con el servidor al procesar tu pedido.");
-    }
-  };
-
-  const responderPasarelaLocal = async (estadoTransaccion: "APPROVED" | "DECLINED") => {
-    if (!pasarelaPendiente) return;
-    try {
-      const res = await fetch(`${API_URL}/api/webhook/pagos`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          numero_factura: pasarelaPendiente.numero_factura,
-          estado_transaccion: estadoTransaccion,
-        }),
-      });
-      if (res.ok) {
-        const actualizada: FacturaAutomatica = await res.json();
-        setPasarelaPendiente(null);
-        setFacturaFinal(actualizada);
-        sincronizarConRust();
-        if (estadoTransaccion === "APPROVED") {
-          mostrarAviso(`✅ ¡Pago recibido! Factura ${actualizada.numero_factura} confirmada.`);
-        } else {
-          mostrarAviso(`❌ Pago rechazado. Las prendas volvieron al inventario.`);
-        }
-      } else {
-        mostrarAviso(`⚠️ ${await res.text()}`);
-      }
-    } catch {
-      mostrarAviso("⚠️ Error de conexión al confirmar el estado del pago.");
+      setErrorOrden(enviada ? "No recibimos confirmación. Consulta a la tienda antes de repetir el pedido." :
+        "No se pudo verificar el catálogo. Tu pedido todavía no se envió.");
+    } finally {
+      ordenEnCurso.current=false;
+      setProcesando(false);
     }
   };
 
@@ -1146,11 +1248,11 @@ export default function UrbanStreetPlatform() {
   return (
     <div className="min-h-screen bg-[#09090B] text-white">
       <div className="bg-gradient-to-r from-purple-950 via-purple-600 to-purple-950 text-center text-[10px] sm:text-xs font-extrabold tracking-[0.14em] sm:tracking-[0.16em] py-2 px-3 uppercase">
-        ⚡ NUEVA COLECCIÓN • DESPACHOS DESDE BOGOTÁ D.C. A TODA COLOMBIA • PAGOS SEGUROS CON WOMPI ⚡
+        ⚡ NUEVA COLECCIÓN • DESPACHOS DESDE BOGOTÁ D.C. A TODA COLOMBIA {WOMPI_ACTIVO ? "• PAGOS CON WOMPI" : "• PAGO CONTRAENTREGA"} ⚡
       </div>
 
       {notificacion && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[92vw] sm:w-auto max-w-lg bg-[#141418] border border-purple-500 text-purple-200 px-4 py-3 rounded-2xl sm:rounded-full shadow-2xl text-xs sm:text-sm font-bold flex items-center justify-between gap-3">
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[120] w-[92vw] sm:w-auto max-w-lg bg-[#141418] border border-purple-500 text-purple-200 px-4 py-3 rounded-2xl sm:rounded-full shadow-2xl text-xs sm:text-sm font-bold flex items-center justify-between gap-3">
           <span>{notificacion}</span>
           <button onClick={() => setNotificacion(null)} className="shrink-0">✕</button>
         </div>
@@ -1448,6 +1550,13 @@ export default function UrbanStreetPlatform() {
           </div>
         </div>
 
+        {!cargandoCatalogo && !errorConexion && productos.length===0 && (
+          <div className="rounded-2xl border border-zinc-800 bg-[#121216] p-8 text-center">
+            <h3 className="font-black uppercase">Próximamente</h3>
+            <p className="mt-2 text-sm text-zinc-400">Estamos preparando nuevas prendas para la tienda.</p>
+            <button type="button" className="mt-4 text-purple-300" onClick={()=>void sincronizarConRust()}>Actualizar catálogo</button>
+          </div>
+        )}
         {cargandoCatalogo && productos.length === 0 && (
           <div className="bg-[#121216] border border-purple-500/40 rounded-2xl p-8 text-center space-y-2 mb-6">
             <p className="text-sm font-extrabold text-purple-300 animate-pulse">
@@ -1472,6 +1581,7 @@ export default function UrbanStreetPlatform() {
           </div>
         )}
 
+        {productos.length>0 && !productosFiltrados.length && <p role="status" className="text-sm py-8 text-center text-zinc-400">No encontramos prendas con estos filtros. Prueba otra categoría o talla.</p>}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7 items-start">
           {productosFiltrados.map((prod) => {
             const coloresProd = obtenerColoresProducto(prod);
@@ -1701,7 +1811,7 @@ export default function UrbanStreetPlatform() {
                     </a>
                   </div>
                   <button
-                    disabled={stockTalla === 0}
+                    disabled={stockTalla === 0 || reservando || procesando}
                     onClick={() => apartar10Min(prod)}
                     className="w-full bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 hover:border-purple-500 disabled:opacity-40 text-zinc-300 text-[11px] font-bold uppercase py-2 rounded-lg transition"
                   >
@@ -2175,7 +2285,7 @@ export default function UrbanStreetPlatform() {
       {/* CARRITO LATERAL CON CONTROL DE CANTIDADES Y ENVÍO A WHATSAPP */}
       {carritoAbierto && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex justify-end">
-          <div className="bg-[#121216] border-l border-zinc-800 w-full max-w-md h-full flex flex-col justify-between p-4 sm:p-6">
+          <div className="bg-[#121216] border-l border-zinc-800 w-full max-w-md h-full overflow-y-auto flex flex-col justify-between p-4 sm:p-6">
             <div>
               <div className="flex justify-between items-center border-b border-zinc-800 pb-4">
                 <h3 className="font-black uppercase text-base sm:text-lg">Tu Bolsa Urban Street</h3>
@@ -2192,6 +2302,13 @@ export default function UrbanStreetPlatform() {
                     >
                       <div className="min-w-0">
                         <p className="font-bold text-sm truncate">{item.producto.nombre}</p>
+                        {item.reservaId && (
+                          <p className="text-xs font-bold text-amber-300 tabular-nums mt-1">
+                            {reservaVigente(item,ahoraReserva) && ahoraReserva ?
+                              "Reserva · " + new Date(Math.max(0,(item.venceEn ?? 0)-ahoraReserva)).toISOString().slice(14,19) :
+                              "Reserva vencida · retira esta línea"}
+                          </p>
+                        )}
                         <p className="text-xs text-zinc-400">
                           {item.color} • Talla {item.talla} • ${item.precioUnitario.toLocaleString("es-CO")} c/u
                         </p>
@@ -2204,7 +2321,7 @@ export default function UrbanStreetPlatform() {
                         <div className="flex items-center gap-1.5 bg-zinc-950 border border-zinc-700 rounded-lg px-1.5 py-1">
                           <button
                             type="button"
-                            onClick={() => actualizarCantidadCarrito(idx, -1)}
+                            disabled={!!item.reservaId} aria-label="Restar unidad" onClick={() => actualizarCantidadCarrito(idx, -1)}
                             className="w-6 h-6 rounded bg-zinc-800 text-xs font-black"
                           >
                             −
@@ -2212,7 +2329,7 @@ export default function UrbanStreetPlatform() {
                           <span className="w-5 text-center text-xs font-black">{item.cantidad}</span>
                           <button
                             type="button"
-                            onClick={() => actualizarCantidadCarrito(idx, 1)}
+                            disabled={!!item.reservaId} aria-label="Sumar unidad" onClick={() => actualizarCantidadCarrito(idx, 1)}
                             className="w-6 h-6 rounded bg-zinc-800 text-xs font-black"
                           >
                             +
@@ -2256,8 +2373,11 @@ export default function UrbanStreetPlatform() {
                   </span>
                 </div>
 
+                {conReservas && <p className="text-xs text-zinc-400">Las cantidades reservadas son fijas. Si retiras una reserva, las unidades se liberan al vencer el plazo.</p>}
+                {problemaBolsa && <p role="alert" className="text-xs text-amber-300">{problemaBolsa}</p>}
                 <button
-                  onClick={() => setCheckoutAbierto(true)}
+                  disabled={!!problemaBolsa || cargandoCatalogo || procesando || reservando}
+                  onClick={() => {setErrorOrden("");setCheckoutAbierto(true);}}
                   className="w-full bg-purple-600 hover:bg-purple-500 text-white font-extrabold uppercase py-3.5 rounded-xl transition mt-1"
                 >
                   Continuar a Envío y Pago →
@@ -2294,6 +2414,7 @@ export default function UrbanStreetPlatform() {
             onSubmit={procesarCheckout}
             className="bg-[#141418] border border-purple-500/50 rounded-2xl max-w-xl w-full p-5 sm:p-8 space-y-4 max-h-[92vh] overflow-y-auto"
           >
+            <fieldset disabled={procesando} className="min-w-0 space-y-4">
             <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
               <div>
                 <h3 className="font-black uppercase text-base sm:text-lg">Despacho y Pago Seguro</h3>
@@ -2394,11 +2515,12 @@ export default function UrbanStreetPlatform() {
                 )}
               </select>
               <select
-                value={fechaEntrega}
+                disabled={tipoEntrega.includes("Express")}
+                value={tipoEntrega.includes("Express") ? "Hoy | Express" : fechaEntrega}
                 onChange={(e) => setFechaEntrega(e.target.value)}
                 className="bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2 text-xs"
               >
-                <option value="Hoy | Franja Tarde">Hoy | Franja Tarde</option>
+                {tipoEntrega.includes("Express") && <option value="Hoy | Express">Hoy · Express</option>}
                 <option value="Mañana | 9:00 AM - 1:00 PM">Mañana | 9:00 AM - 1:00 PM</option>
                 <option value="Mañana | 2:00 PM - 6:00 PM">Mañana | 2:00 PM - 6:00 PM</option>
               </select>
@@ -2408,7 +2530,7 @@ export default function UrbanStreetPlatform() {
               onChange={(e) => setMetodoPago(e.target.value)}
               className="w-full bg-zinc-900 border border-purple-500/60 rounded-lg px-3 py-2.5 text-xs font-bold"
             >
-              <option value="WOMPI">💳 Pasarela Segura Wompi (PSE, Nequi, Tarjetas Débito/Crédito)</option>
+              {WOMPI_ACTIVO && <option value="WOMPI">Wompi · PSE, Nequi y tarjetas</option>}
               <option value="CONTRAENTREGA">💵 Pago Contraentrega al recibir</option>
             </select>
             <div className="bg-zinc-900/90 border border-zinc-800 rounded-xl p-4 space-y-1.5 text-xs">
@@ -2433,12 +2555,14 @@ export default function UrbanStreetPlatform() {
                 <span>${totalConEnvio.toLocaleString("es-CO")} COP</span>
               </div>
             </div>
-            <button
-              type="submit"
-              className="w-full bg-purple-600 hover:bg-purple-500 font-extrabold uppercase py-4 rounded-xl text-xs"
-            >
-              {metodoPago === "CONTRAENTREGA" ? "Confirmar Pedido Contraentrega →" : "Ir a Pagar con Wompi →"}
+            {errorTarifa && <button type="button" className="text-amber-300 text-sm" onClick={()=>setReintentoTarifa(n=>n+1)}>No se pudo cotizar. Reintentar envío</button>}
+            {(problemaBolsa || errorOrden) && <p role="alert" className="text-sm text-amber-300">{problemaBolsa || errorOrden}</p>}
+            <button type="submit" disabled={!cotizada || procesando || !!problemaBolsa || !carrito.length}
+              className="w-full bg-purple-600 hover:bg-purple-500 disabled:opacity-50 font-extrabold uppercase py-4 rounded-xl text-xs">
+              {procesando ? "Verificando pedido…" : !cotizada ? "Esperando tarifa de envío" :
+                metodoPago === "CONTRAENTREGA" ? "Confirmar pedido contraentrega →" : "Ir a pagar con Wompi →"}
             </button>
+            </fieldset>
           </form>
         </div>
       )}
@@ -2530,36 +2654,15 @@ export default function UrbanStreetPlatform() {
         </div>
       )}
 
-      {/* SIMULADOR LOCAL DE PASARELA */}
       {pasarelaPendiente && (
-        <div className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-4">
-          <div className="bg-[#141418] border-2 border-purple-500 rounded-2xl max-w-md w-full p-7 space-y-5 text-center">
-            <span className="text-4xl block">💳</span>
-            <h3 className="text-xl font-black uppercase">Pasarela de Pago Wompi</h3>
-            <p className="text-xs text-zinc-400">
-              Orden <strong className="text-white">{pasarelaPendiente.numero_factura}</strong> por{" "}
-              <strong className="text-purple-400">
-                ${pasarelaPendiente.total_pagado_cop.toLocaleString("es-CO")} COP
-              </strong>.
-              <br />
-              <span className="text-[11px] text-amber-400">
-                (Modo prueba activo mientras conectas tus llaves reales de Wompi)
-              </span>
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-              <button
-                onClick={() => responderPasarelaLocal("APPROVED")}
-                className="bg-emerald-600 hover:bg-emerald-500 text-xs font-extrabold uppercase py-3.5 rounded-xl"
-              >
-                ✅ Simular Pago Aprobado
-              </button>
-              <button
-                onClick={() => responderPasarelaLocal("DECLINED")}
-                className="bg-rose-600 hover:bg-rose-500 text-xs font-extrabold uppercase py-3.5 rounded-xl"
-              >
-                ❌ Simular Rechazo
-              </button>
-            </div>
+        <div className="fixed inset-0 z-[90] bg-black/90 flex items-center justify-center p-4">
+          <div role="dialog" aria-modal="true" aria-label="Pago pendiente" className="bg-[#141418] border border-purple-500 rounded-2xl max-w-md p-6 space-y-4">
+            <p className="text-xs uppercase tracking-widest text-amber-300">Pago pendiente</p>
+            <h3 className="font-black text-xl">Pedido {pasarelaPendiente.numero_factura}</h3>
+            <p className="text-sm">Tu pedido ya está registrado. No se pudo abrir Wompi. No crees otra orden.</p>
+            <button type="button" disabled={abriendoPago} className="bg-purple-600 p-3 rounded-xl font-bold w-full"
+              onClick={()=>void iniciarPago(pasarelaPendiente)}>{abriendoPago ? "Abriendo…" : "Reintentar con el mismo pedido"}</button>
+            <button type="button" className="w-full py-2 text-zinc-300" onClick={()=>{setFacturaFinal(pasarelaPendiente);setPasarelaPendiente(null);}}>Ver comprobante del pedido</button>
           </div>
         </div>
       )}
@@ -2583,7 +2686,9 @@ export default function UrbanStreetPlatform() {
             <div className="text-xs space-y-1 bg-zinc-100 p-3 rounded-xl">
               <p><strong>Cliente:</strong> {facturaFinal.cliente_nombre} ({facturaFinal.cliente_whatsapp})</p>
               <p><strong>Destino:</strong> {facturaFinal.direccion_envio} — {facturaFinal.ciudad}</p>
-              <p><strong>Estado de Pago:</strong> {facturaFinal.estado_pago}</p>
+              <p><strong>Estado de pago:</strong> {facturaFinal.estado_pago}</p>
+              {facturaFinal.estado_pago.startsWith("PENDIENTE") && <p className="text-amber-800 font-bold">El pedido está registrado. El recaudo sigue pendiente de confirmación.</p>}
+              {facturaFinal.estado_pago==="CONFIRMADO_CONTRAENTREGA" && <p className="font-bold">Paga al recibir tu pedido.</p>}
             </div>
             <div className="space-y-1 text-xs">
               {facturaFinal.items.map((it, idx) => (
@@ -2618,7 +2723,7 @@ export default function UrbanStreetPlatform() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2">
               <a
                 href={`https://wa.me/${WHATSAPP_TIENDA}?text=${encodeURIComponent(
-                  `¡Hola Urban Street! Adjunto mi comprobante *${facturaFinal.numero_factura}* (${facturaFinal.estado_pago}) por $${facturaFinal.total_pagado_cop.toLocaleString("es-CO")} COP.`
+                  `¡Hola Urban Street! Quiero consultar mi pedido *${facturaFinal.numero_factura}* (${facturaFinal.estado_pago}) por $${facturaFinal.total_pagado_cop.toLocaleString("es-CO")} COP.`
                 )}`}
                 target="_blank"
                 rel="noreferrer"
