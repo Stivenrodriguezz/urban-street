@@ -2,7 +2,7 @@ use axum::{
     extract::{Multipart, Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
     Json, Router,
 };
 use chrono::{Duration, Local, NaiveDate};
@@ -12,8 +12,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    env,
-    fs,
+    env, fs,
     net::SocketAddr,
     sync::{Arc, RwLock},
 };
@@ -23,7 +22,7 @@ use tower_http::{
 };
 
 // ============================================================================
-// MODELOS DE DATOS URBAN STREET (v5.6 - Colores + Tallas + Stock por Color)
+// MODELOS DE DATOS URBAN STREET (v5.7 - Tablas Conectadas + Logística + CRM)
 // ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Producto {
@@ -42,7 +41,7 @@ pub struct Producto {
     pub tallas_stock: HashMap<String, u32>,
     #[serde(default)]
     pub colores: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "stock_por_color_talla")]
     pub colores_stock: HashMap<String, HashMap<String, u32>>,
     #[serde(default)]
     pub imagen_url: String,
@@ -50,59 +49,117 @@ pub struct Producto {
     pub imagenes: Vec<String>,
 }
 
+fn producto_desde_fila(mut v: serde_json::Value) -> Result<Producto,String> {
+    let sku = v["sku"].as_str().filter(|s| !s.is_empty()).ok_or("Falta SKU")?.to_owned();
+    v["id"] = json!(sku);
+    v["tallas_stock"] = v["stock_por_talla"].clone();
+    for k in ["precio","precio_descuento"] {
+        if k=="precio_descuento" && v[k].is_null() { continue; }
+        let n = v[k].as_f64().ok_or("Precio inválido")?;
+        if n.fract()!=0.0 || n<0.0 || n>9_999_999_999.0 {return Err("Se requieren pesos enteros".into());}
+        v[k]=json!(n as u64);
+    }
+    for k in ["descripcion","imagen_url","imagenes","colores","colores_stock"] {
+        if v[k].is_null() {v.as_object_mut().unwrap().remove(k);}
+    }
+    let mut p: Producto = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    if p.imagenes.is_empty() && !p.imagen_url.is_empty(){p.imagenes.push(p.imagen_url.clone());}
+    if p.imagen_url.is_empty(){p.imagen_url=p.imagenes.first().cloned().unwrap_or_default();}
+    Ok(p)
+}
+
+fn fila_producto(p: &Producto) -> Result<serde_json::Value,String> {
+    let total:u64=p.tallas_stock.values().map(|&n|u64::from(n)).sum();
+    if total>i32::MAX as u64 {return Err("Stock fuera de rango".into());}
+    let mut v=serde_json::to_value(p).map_err(|e|e.to_string())?;
+    let o=v.as_object_mut().ok_or("Producto inválido")?;
+    o.remove("id"); o.remove("tallas_stock");
+    let mut tallas:Vec<_>=p.tallas_stock.keys().collect();
+    tallas.sort();
+    v["sku"]=json!(p.id);
+    v["stock_por_talla"]=json!(p.tallas_stock);
+    v["tallas"]=json!(tallas);
+    v["stock_total"]=json!(total);
+    v["estado_inventario"]=json!(if total==0 {"AGOTADO"} else if p.ultimas_unidades {"ULTIMAS_UNIDADES"} else {"DISPONIBLE"});
+    v["galeria_urls"]=json!(p.imagenes);
+    v["imagenes_urls"]=json!(p.imagenes);
+    Ok(v)
+}
+
 fn consolidar_stock_desde_colores(
     tallas_base: &HashMap<String, u32>,
     colores: &[String],
     colores_stock: &HashMap<String, HashMap<String, u32>>,
-) -> (Vec<String>, HashMap<String, HashMap<String, u32>>, HashMap<String, u32>) {
+) -> (
+    Vec<String>,
+    HashMap<String, HashMap<String, u32>>,
+    HashMap<String, u32>,
+) {
     let mut lista_colores: Vec<String> = Vec::new();
-    for c in colores {
-        let limpio = c.trim().to_string();
-        if !limpio.is_empty() && !lista_colores.iter().any(|x| x.eq_ignore_ascii_case(&limpio)) {
-            lista_colores.push(limpio);
-        }
-    }
-    for k in colores_stock.keys() {
-        let limpio = k.trim().to_string();
-        if !limpio.is_empty() && !lista_colores.iter().any(|x| x.eq_ignore_ascii_case(&limpio)) {
+
+    for color in colores {
+        let limpio = color.trim().to_string();
+        if !limpio.is_empty()
+            && !lista_colores
+                .iter()
+                .any(|existente| existente.eq_ignore_ascii_case(&limpio))
+        {
             lista_colores.push(limpio);
         }
     }
 
-    if !colores_stock.is_empty() {
-        let mut mapa_colores_limpio: HashMap<String, HashMap<String, u32>> = HashMap::new();
-        let mut acumulado_tallas: HashMap<String, u32> = HashMap::new();
+    for color in colores_stock.keys() {
+        let limpio = color.trim().to_string();
+        if !limpio.is_empty()
+            && !lista_colores
+                .iter()
+                .any(|existente| existente.eq_ignore_ascii_case(&limpio))
+        {
+            lista_colores.push(limpio);
+        }
+    }
 
-        for c in &lista_colores {
-            if let Some(tallas_c) = colores_stock.get(c) {
-                let mut limpias: HashMap<String, u32> = HashMap::new();
-                for (t, cant) in tallas_c {
-                    let t_limpia = t.trim().to_string();
-                    if !t_limpia.is_empty() {
-                        limpias.insert(t_limpia.clone(), *cant);
-                        *acumulado_tallas.entry(t_limpia).or_insert(0) += *cant;
-                    }
+    // Productos sin variantes de color conservan su inventario plano.
+    if lista_colores.is_empty() {
+        return (lista_colores, HashMap::new(), tallas_base.clone());
+    }
+
+    let mut matriz_limpia: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let mut totales_talla: HashMap<String, u32> = HashMap::new();
+
+    for (indice, color) in lista_colores.iter().enumerate() {
+        let existente = colores_stock
+            .iter()
+            .find(|(nombre, _)| nombre.trim().eq_ignore_ascii_case(color));
+
+        let mut tallas_color = HashMap::new();
+
+        if let Some((_, stock_existente)) = existente {
+            for (talla, cantidad) in stock_existente {
+                let talla_limpia = talla.trim();
+                if !talla_limpia.is_empty() {
+                    tallas_color.insert(talla_limpia.to_string(), *cantidad);
+                    *totales_talla.entry(talla_limpia.to_string()).or_insert(0) += *cantidad;
                 }
-                mapa_colores_limpio.insert(c.clone(), limpias);
-            } else {
-                let mut default_tallas = HashMap::new();
-                for (t, cant) in tallas_base {
-                    default_tallas.insert(t.clone(), *cant);
-                    *acumulado_tallas.entry(t.clone()).or_insert(0) += *cant;
-                }
-                mapa_colores_limpio.insert(c.clone(), default_tallas);
+            }
+        } else if colores_stock.is_empty() && indice == 0 {
+            // Al crear la matriz por primera vez, el stock plano se asigna una sola vez,
+            // al primer color. Copiarlo a todos los colores duplicaba el inventario.
+            for (talla, cantidad) in tallas_base {
+                tallas_color.insert(talla.clone(), *cantidad);
+                *totales_talla.entry(talla.clone()).or_insert(0) += *cantidad;
+            }
+        } else {
+            // Un color nuevo no hereda unidades de otro color.
+            for talla in tallas_base.keys() {
+                tallas_color.insert(talla.clone(), 0);
             }
         }
 
-        return (lista_colores, mapa_colores_limpio, acumulado_tallas);
+        matriz_limpia.insert(color.clone(), tallas_color);
     }
 
-    let mut mapa_colores: HashMap<String, HashMap<String, u32>> = HashMap::new();
-    for c in &lista_colores {
-        mapa_colores.insert(c.clone(), tallas_base.clone());
-    }
-
-    (lista_colores, mapa_colores, tallas_base.clone())
+    (lista_colores, matriz_limpia, totales_talla)
 }
 
 fn descontar_stock_producto(
@@ -111,33 +168,46 @@ fn descontar_stock_producto(
     color_opt: Option<&str>,
     cantidad: u32,
 ) -> Result<(), String> {
-    let total_talla = p.tallas_stock.get(talla).copied().unwrap_or(0);
+    if cantidad==0 {return Err("Cantidad inválida".into());}
+    let talla=talla.trim();
+    let total_talla = p.tallas_stock.get(talla).copied().ok_or_else(||
+        format!("{} no tiene talla {}. Tallas registradas: {:?}",p.nombre,talla,p.tallas_stock.keys().collect::<Vec<_>>()))?;
     if total_talla < cantidad {
         return Err(format!(
             "Stock insuficiente para {} en talla {}.",
             p.nombre, talla
         ));
     }
+    if !p.colores.is_empty() {
+        let color = color_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("Selecciona un color para {}.", p.nombre))?;
 
-    if let Some(col) = color_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        if let Some(mapa_tallas) = p.colores_stock.get_mut(col) {
-            let disp_color = mapa_tallas.get(talla).copied().unwrap_or(0);
-            if disp_color < cantidad {
-                return Err(format!(
-                    "Stock insuficiente para {} en color {} y talla {}.",
-                    p.nombre, col, talla
-                ));
-            }
-            if let Some(cant_mut) = mapa_tallas.get_mut(talla) {
-                *cant_mut = cant_mut.saturating_sub(cantidad);
-            }
+        let clave_color = p
+            .colores_stock
+            .keys()
+            .find(|nombre| nombre.eq_ignore_ascii_case(color))
+            .cloned()
+            .ok_or_else(|| format!("El color {} no está disponible para {}.", color, p.nombre))?;
+
+        let mapa_tallas = p.colores_stock.get_mut(&clave_color).ok_or_else(|| {
+            format!("No existe inventario del color {} para {}.", color, p.nombre)
+        })?;
+        let disp_color = mapa_tallas.get(talla).copied().unwrap_or(0);
+        if disp_color < cantidad {
+            return Err(format!(
+                "Stock insuficiente para {} en color {} y talla {}.",
+                p.nombre, color, talla
+            ));
+        }
+        if let Some(cant_mut) = mapa_tallas.get_mut(talla) {
+            *cant_mut = cant_mut.saturating_sub(cantidad);
         }
     }
-
     if let Some(cant_talla) = p.tallas_stock.get_mut(talla) {
         *cant_talla = cant_talla.saturating_sub(cantidad);
     }
-
     Ok(())
 }
 
@@ -149,7 +219,6 @@ fn reintegrar_stock_producto(
 ) {
     let entry_talla = p.tallas_stock.entry(talla.to_string()).or_insert(0);
     *entry_talla += cantidad;
-
     if let Some(col) = color_opt.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let entry_color = p
             .colores_stock
@@ -187,10 +256,16 @@ pub struct ReglaDescuento {
     pub mensaje_promo: String,
 }
 
+fn default_cargo_staff() -> String {
+    "Asesor Comercial".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsuarioStaff {
     pub id: String,
     pub nombre: String,
+    #[serde(default = "default_cargo_staff")]
+    pub cargo: String,
     pub rol: String, // "ADMIN" | "VENDEDOR"
     pub token_acceso: String,
 }
@@ -206,6 +281,9 @@ fn default_ciudad() -> String {
 }
 fn default_origen() -> String {
     "Tienda Web".to_string()
+}
+fn default_estado_envio() -> String {
+    "POR_DESPACHAR".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,8 +332,12 @@ pub struct FacturaAutomatica {
     pub consecutivo: u64,
     pub numero_factura: String,
     pub fecha_emision: String,
+    #[serde(default)]
+    pub cliente_id: Option<String>,
     pub cliente_nombre: String,
     pub cliente_whatsapp: String,
+    #[serde(default, alias = "cliente_email")]
+    pub cliente_correo: String,
     pub pais: String,
     pub departamento: String,
     pub ciudad: String,
@@ -276,6 +358,12 @@ pub struct FacturaAutomatica {
     pub total_pagado_cop: u64,
     pub estado_pago: String,
     pub despachado: bool,
+    #[serde(default = "default_estado_envio")]
+    pub estado_envio: String,
+    #[serde(default)]
+    pub transportadora: Option<String>,
+    #[serde(default)]
+    pub numero_guia: Option<String>,
     #[serde(default)]
     pub es_combo_outfit: bool,
     #[serde(default)]
@@ -315,6 +403,9 @@ pub struct AppState {
     pub facturas: RwLock<Vec<FacturaAutomatica>>,
     pub postulaciones: RwLock<Vec<PostulacionEmpleo>>,
     pub reservas: RwLock<Vec<ReservaTemporal>>,
+    // Evita que dos solicitudes simultáneas asignen el mismo consecutivo y stock
+    // dentro de esta instancia del backend.
+    pub orden_lock: tokio::sync::Mutex<()>,
     pub http: Client,
     pub supabase_url: String,
     pub supabase_key: String,
@@ -323,59 +414,123 @@ pub struct AppState {
 }
 
 // ============================================================================
-// PERSISTENCIA EN SUPABASE (REST + STORAGE)
+// PERSISTENCIA UNIFICADA EN SUPABASE (TODAS LAS TABLAS CONECTADAS)
 // ============================================================================
 impl AppState {
     fn supabase_habilitado(&self) -> bool {
         !self.supabase_url.is_empty() && !self.supabase_key.is_empty()
     }
 
-    async fn cargar_desde_supabase(&self) {
+    async fn upsert_supabase<T: Serialize>(
+        &self,
+        tabla: &str,
+        columna_conflicto: &str,
+        valor_conflicto: &str,
+        payload: &T,
+    ) -> Result<(), String> {
         if !self.supabase_habilitado() {
-            println!("⚠️ SUPABASE_URL no configurada. Ejecutando en memoria local.");
-            return;
+            return Err("Supabase no está configurado en el backend.".to_string());
         }
 
-        // 1. Productos
-        let url_prod = format!("{}/rest/v1/productos?select=*", self.supabase_url);
-        if let Ok(resp) = self
+        let url = format!("{}/rest/v1/{}", self.supabase_url, tabla);
+        let filtro = format!("eq.{}", valor_conflicto);
+
+        // Primero actualiza por clave estable. Esto permite sincronizar tablas históricas
+        // incluso cuando todavía no tienen una restricción UNIQUE para ON CONFLICT.
+        let patch = self
             .http
-            .get(&url_prod)
+            .patch(&url)
+            .query(&[(columna_conflicto, filtro.as_str())])
             .header("apikey", &self.supabase_key)
             .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=representation")
+            .json(payload)
             .send()
             .await
-        {
-            if let Ok(mut lista) = resp.json::<Vec<Producto>>().await {
-                if !lista.is_empty() {
-                    for p in &mut lista {
-                        if p.imagenes.is_empty() && !p.imagen_url.is_empty() {
-                            p.imagenes.push(p.imagen_url.clone());
-                        } else if !p.imagenes.is_empty() && p.imagen_url.is_empty() {
-                            p.imagen_url = p.imagenes[0].clone();
-                        }
-                        let (cols, col_stock, tallas_acc) = consolidar_stock_desde_colores(
-                            &p.tallas_stock,
-                            &p.colores,
-                            &p.colores_stock,
-                        );
-                        p.colores = cols;
-                        p.colores_stock = col_stock;
-                        if !tallas_acc.is_empty() {
-                            p.tallas_stock = tallas_acc;
-                        }
-                    }
-                    *self.productos.write().unwrap() = lista;
-                } else {
-                    let iniciales = self.productos.read().unwrap().clone();
-                    for p in iniciales {
-                        self.guardar_producto_supabase(&p).await;
-                    }
+            .map_err(|e| format!("No se pudo conectar con Supabase ({tabla}): {e}"))?;
+
+        let patch_status = patch.status();
+        let patch_body = patch.text().await.unwrap_or_default();
+        if patch_status.is_success() {
+            if let Ok(serde_json::Value::Array(filas)) =
+                serde_json::from_str::<serde_json::Value>(&patch_body)
+            {
+                if !filas.is_empty() {
+                    return Ok(());
                 }
             }
         }
 
-        // 2. Facturas
+        // Si no existía el registro, se inserta. Se conserva el error del PATCH para
+        // incluir contexto cuando también falle el INSERT.
+        let insert = self
+            .http
+            .post(&url)
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .header("Content-Type", "application/json")
+            .header("Prefer", "return=minimal")
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| format!("No se pudo insertar en Supabase ({tabla}): {e}"))?;
+
+        if insert.status().is_success() {
+            return Ok(());
+        }
+
+        let status = insert.status();
+        let body = insert.text().await.unwrap_or_default();
+        Err(format!(
+            "Supabase rechazó la escritura en {tabla} (HTTP {status}). {body}. Respuesta PATCH previa: HTTP {patch_status} {patch_body}"
+        ))
+    }
+
+    async fn eliminar_supabase(&self, tabla: &str, columna: &str, valor: &str) -> Result<(), String> {
+        if !self.supabase_habilitado() {
+            return Err("Supabase no está configurado en el backend.".to_string());
+        }
+
+        let url = format!("{}/rest/v1/{}", self.supabase_url, tabla);
+        let filtro = format!("eq.{}", valor);
+        let resp = self
+            .http
+            .delete(&url)
+            .query(&[(columna, filtro.as_str())])
+            .header("apikey", &self.supabase_key)
+            .header("Authorization", format!("Bearer {}", self.supabase_key))
+            .send()
+            .await
+            .map_err(|e| format!("No se pudo eliminar en Supabase ({tabla}): {e}"))?;
+
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            Err(format!("Supabase rechazó DELETE en {tabla} (HTTP {status}): {body}"))
+        }
+    }
+
+    async fn cargar_desde_supabase(&self) {
+        if !self.supabase_habilitado() {
+            panic!("Configura SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY antes de iniciar.");
+        }
+
+        // Los identificadores públicos son SKU. El UUID solo pertenece a PostgreSQL.
+        let filas = self.http.get(format!("{}/rest/v1/productos?select=*&order=id", self.supabase_url))
+            .header("apikey",&self.supabase_key)
+            .bearer_auth(&self.supabase_key).send().await
+            .expect("Conexión de catálogo").error_for_status().expect("Lectura de catálogo")
+            .json::<Vec<serde_json::Value>>().await.expect("JSON de catálogo");
+        let lista: Vec<Producto> = filas.into_iter().map(|fila|
+            producto_desde_fila(fila).expect("Producto incompatible. Revisar 01_estructura.sql")
+        ).collect();
+        *self.productos.write().unwrap() = lista;
+
+        // 2. Facturas (fusión unificada de facturas + urban_street_facturas + urban_street_facturas_whatsapp)
+        let mut mapa_facturas: HashMap<String, FacturaAutomatica> = HashMap::new();
         let url_fac = format!(
             "{}/rest/v1/facturas?select=*&order=consecutivo.asc",
             self.supabase_url
@@ -389,9 +544,95 @@ impl AppState {
             .await
         {
             if let Ok(lista) = resp.json::<Vec<FacturaAutomatica>>().await {
-                *self.facturas.write().unwrap() = lista;
+                for f in lista {
+                    mapa_facturas.insert(f.numero_factura.clone(), f);
+                }
             }
         }
+
+        for tabla_extra in ["urban_street_facturas", "urban_street_facturas_whatsapp"] {
+            let url_extra = format!(
+                "{}/rest/v1/{}?select=*&order=consecutivo.asc",
+                self.supabase_url, tabla_extra
+            );
+            if let Ok(resp) = self
+                .http
+                .get(&url_extra)
+                .header("apikey", &self.supabase_key)
+                .header("Authorization", format!("Bearer {}", self.supabase_key))
+                .send()
+                .await
+            {
+                if let Ok(filas) = resp.json::<Vec<serde_json::Value>>().await {
+                    for fila in filas {
+                        let candidato = if fila.get("datos_completos").is_some()
+                            && fila["datos_completos"].is_object()
+                        {
+                            serde_json::from_value::<FacturaAutomatica>(
+                                fila["datos_completos"].clone(),
+                            )
+                            .or_else(|_| serde_json::from_value::<FacturaAutomatica>(fila.clone()))
+                        } else {
+                            serde_json::from_value::<FacturaAutomatica>(fila.clone())
+                        };
+                        if let Ok(mut f) = candidato {
+                            if !f.numero_factura.trim().is_empty() {
+                                if let Some(guia) = fila["numero_guia"].as_str() {
+                                    if !guia.is_empty() {
+                                        f.numero_guia = Some(guia.to_string());
+                                    }
+                                }
+                                if let Some(transp) = fila["transportadora"].as_str() {
+                                    if !transp.is_empty() {
+                                        f.transportadora = Some(transp.to_string());
+                                    }
+                                }
+                                if let Some(est_env) = fila["estado_envio"].as_str() {
+                                    if !est_env.is_empty() {
+                                        f.estado_envio = est_env.to_string();
+                                    }
+                                }
+                                if let Some(comp) = fila["comprobante_url"].as_str() {
+                                    if !comp.is_empty() {
+                                        f.comprobante_url = Some(comp.to_string());
+                                    }
+                                }
+                                mapa_facturas
+                                    .entry(f.numero_factura.clone())
+                                    .and_modify(|prev| {
+                                        if tabla_extra == "urban_street_facturas" { *prev = f.clone(); }
+                                        if f.comprobante_url.is_some() {
+                                            prev.comprobante_url = f.comprobante_url.clone();
+                                        }
+                                        if f.numero_guia.is_some() {
+                                            prev.numero_guia = f.numero_guia.clone();
+                                        }
+                                        if f.transportadora.is_some() {
+                                            prev.transportadora = f.transportadora.clone();
+                                        }
+                                        if f.despachado {
+                                            prev.despachado = true;
+                                        }
+                                        if f.estado_envio != "POR_DESPACHAR" {
+                                            prev.estado_envio = f.estado_envio.clone();
+                                        }
+                                        if f.estado_pago == "ANULADA" || f.estado_pago == "ANULADO" {
+                                            prev.estado_pago = "ANULADA".to_string();
+                                            prev.motivo_anulacion = f.motivo_anulacion.clone();
+                                            prev.anulado_por = f.anulado_por.clone();
+                                        }
+                                    })
+                                    .or_insert(f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut facturas_ordenadas: Vec<FacturaAutomatica> = mapa_facturas.into_values().collect();
+        facturas_ordenadas.sort_by_key(|f| f.consecutivo);
+        *self.facturas.write().unwrap() = facturas_ordenadas;
 
         // 3. Staff
         let url_staff = format!("{}/rest/v1/staff?select=*", self.supabase_url);
@@ -409,7 +650,7 @@ impl AppState {
                 } else {
                     let iniciales = self.staff.read().unwrap().clone();
                     for u in iniciales {
-                        self.guardar_staff_supabase(&u).await;
+                        if let Err(e) = self.guardar_staff_supabase(&u).await { eprintln!("⚠️ No se pudo sembrar staff {}: {}", u.id, e); }
                     }
                 }
             }
@@ -417,7 +658,7 @@ impl AppState {
 
         // 4. Clientes
         let url_cli = format!(
-            "{}/rest/v1/clientes?select=*&order=fecha_registro.desc",
+            "{}/rest/v1/clientes?select=id,fecha_registro,nombre,documento,whatsapp,email,pais,departamento,ciudad,direccion,genero_preferido,talla_preferida,notas,registrado_por&order=fecha_registro.desc",
             self.supabase_url
         );
         if let Ok(resp) = self
@@ -448,7 +689,7 @@ impl AppState {
             }
         }
 
-        // 6. Configuración Global (Colección y Regla de Descuento)
+        // 6. Configuración Global
         let url_cfg = format!("{}/rest/v1/app_config?select=*", self.supabase_url);
         if let Ok(resp) = self
             .http
@@ -481,155 +722,107 @@ impl AppState {
                 }
                 if !tiene_col {
                     let c = self.coleccion.read().unwrap().clone();
-                    self.guardar_config_supabase("coleccion", &c).await;
+                    if let Err(e) = self.guardar_config_supabase("coleccion", &c).await { eprintln!("⚠️ No se pudo sembrar configuración de colección: {}", e); }
                 }
                 if !tiene_desc {
                     let r = self.regla_descuento.read().unwrap().clone();
-                    self.guardar_config_supabase("regla_descuento", &r).await;
+                    if let Err(e) = self.guardar_config_supabase("regla_descuento", &r).await { eprintln!("⚠️ No se pudo sembrar regla de descuento: {}", e); }
                 }
             }
         }
-
-        println!("✅ Catálogo, Facturas, Staff y CRM Clientes sincronizados con Supabase.");
+        println!("✅ Todas las tablas de Urban Street sincronizadas con Supabase.");
     }
 
-    async fn guardar_producto_supabase(&self, p: &Producto) {
-        if !self.supabase_habilitado() {
-            return;
+    async fn guardar_producto_supabase(&self, p: &Producto) -> Result<(), String> {
+        let fila = fila_producto(p)?;
+        let resp = self.http.post(format!("{}/rest/v1/productos?on_conflict=sku",self.supabase_url))
+            .header("apikey",&self.supabase_key).bearer_auth(&self.supabase_key)
+            .header("Prefer","resolution=merge-duplicates,return=representation")
+            .json(&fila).send().await.map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            eprintln!("Error de catálogo: {}",resp.text().await.unwrap_or_default());
+            return Err("Supabase rechazó el producto. Revisa el registro del servidor.".into());
         }
-        let url = format!("{}/rest/v1/productos", self.supabase_url);
-        let _ = self
-            .http
-            .post(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(p)
-            .send()
+        Ok(())
+    }
+
+    async fn eliminar_producto_supabase(&self, id: &str) -> Result<(), String> {
+        self.eliminar_supabase("productos", "sku", id).await
+    }
+
+    async fn guardar_factura_supabase(&self, f: &FacturaAutomatica) -> Result<(), String> {
+        if !self.supabase_habilitado() {
+            return Err("Variables SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY no configuradas.".to_string());
+        }
+
+        let numero = f.numero_factura.trim();
+        if numero.is_empty() {
+            return Err("La factura no tiene numero_factura; no se puede guardar.".to_string());
+        }
+
+        let datos = serde_json::to_value(f)
+            .map_err(|e| format!("No se pudo serializar la factura {numero}: {e}"))?;
+        let mut payload_espejo = datos.clone();
+        if let Some(obj) = payload_espejo.as_object_mut() {
+            obj.insert("datos_completos".to_string(), datos.clone());
+        }
+
+        // Esta es la tabla histórica que consulta el panel frontend. Su escritura es
+        // obligatoria: no se responde éxito si no queda persistida allí.
+        let mut principal = payload_espejo.clone();
+        principal["canal"] = json!(f.canal_venta);
+        principal["cliente_email"] = json!(f.cliente_correo);
+        let resultado_historico = self
+            .upsert_supabase(
+                "urban_street_facturas",
+                "numero_factura",
+                numero,
+                &principal,
+            )
             .await;
+
+        // El disparador V3/V4 actualiza la tabla general en la misma transacción.
+        resultado_historico?;
+        if f.canal_venta.to_uppercase().contains("WHATSAPP") {
+            if let Err(error) = self
+                .upsert_supabase(
+                    "urban_street_facturas_whatsapp",
+                    "numero_factura",
+                    numero,
+                    &payload_espejo,
+                )
+                .await
+            {
+                eprintln!("⚠️ Espejo WhatsApp no actualizado para {numero}: {error}");
+            }
+        }
+
+        Ok(())
     }
 
-    async fn eliminar_producto_supabase(&self, id: &str) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/productos?id=eq.{}", self.supabase_url, id);
-        let _ = self
-            .http
-            .delete(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .send()
-            .await;
+    async fn guardar_cliente_supabase(&self, c: &Cliente) -> Result<(), String> {
+        self.upsert_supabase("clientes", "id", &c.id, c).await
     }
 
-    async fn guardar_factura_supabase(&self, f: &FacturaAutomatica) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/facturas", self.supabase_url);
-        let _ = self
-            .http
-            .post(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(f)
-            .send()
-            .await;
+    async fn eliminar_cliente_supabase(&self, id: &str) -> Result<(), String> {
+        self.eliminar_supabase("clientes", "id", id).await
     }
 
-    async fn guardar_cliente_supabase(&self, c: &Cliente) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/clientes", self.supabase_url);
-        let _ = self
-            .http
-            .post(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(c)
-            .send()
-            .await;
+    async fn guardar_staff_supabase(&self, u: &UsuarioStaff) -> Result<(), String> {
+        self.upsert_supabase("staff", "id", &u.id, u).await
     }
 
-    async fn eliminar_cliente_supabase(&self, id: &str) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/clientes?id=eq.{}", self.supabase_url, id);
-        let _ = self
-            .http
-            .delete(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .send()
-            .await;
+    async fn eliminar_staff_supabase(&self, id: &str) -> Result<(), String> {
+        self.eliminar_supabase("staff", "id", id).await
     }
 
-    async fn guardar_staff_supabase(&self, u: &UsuarioStaff) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/staff", self.supabase_url);
-        let _ = self
-            .http
-            .post(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(u)
-            .send()
-            .await;
+    async fn guardar_postulacion_supabase(&self, post: &PostulacionEmpleo) -> Result<(), String> {
+        self.upsert_supabase("postulaciones", "id", &post.id, post).await
     }
 
-    async fn eliminar_staff_supabase(&self, id: &str) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/staff?id=eq.{}", self.supabase_url, id);
-        let _ = self
-            .http
-            .delete(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .send()
-            .await;
-    }
-
-    async fn guardar_postulacion_supabase(&self, post: &PostulacionEmpleo) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/postulaciones", self.supabase_url);
-        let _ = self
-            .http
-            .post(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(post)
-            .send()
-            .await;
-    }
-
-    async fn guardar_config_supabase<T: Serialize>(&self, clave: &str, valor: &T) {
-        if !self.supabase_habilitado() {
-            return;
-        }
-        let url = format!("{}/rest/v1/app_config", self.supabase_url);
+    async fn guardar_config_supabase<T: Serialize>(&self, clave: &str, valor: &T) -> Result<(), String> {
         let payload = json!({ "clave": clave, "valor": valor });
-        let _ = self
-            .http
-            .post(&url)
-            .header("apikey", &self.supabase_key)
-            .header("Authorization", format!("Bearer {}", self.supabase_key))
-            .header("Prefer", "resolution=merge-duplicates")
-            .json(&payload)
-            .send()
-            .await;
+        self.upsert_supabase("app_config", "clave", clave, &payload).await
     }
 
     async fn subir_archivo_storage(
@@ -638,7 +831,11 @@ impl AppState {
         nombre_archivo: &str,
         bytes: Vec<u8>,
         content_type: &str,
-    ) -> String {
+    ) -> Result<String, String> {
+        if bytes.is_empty() {
+            return Err("El archivo recibido está vacío.".to_string());
+        }
+
         let limpio = nombre_archivo
             .chars()
             .map(|c| {
@@ -656,31 +853,45 @@ impl AppState {
                 "{}/storage/v1/object/{}/{}",
                 self.supabase_url, self.supabase_bucket, ruta_relativa
             );
-            if let Ok(resp) = self
+            let response = self
                 .http
                 .post(&upload_url)
                 .header("apikey", &self.supabase_key)
                 .header("Authorization", format!("Bearer {}", self.supabase_key))
                 .header("Content-Type", content_type)
                 .header("x-upsert", "true")
-                .body(bytes.clone())
+                .body(bytes)
                 .send()
                 .await
-            {
-                if resp.status().is_success() {
-                    return format!(
-                        "{}/storage/v1/object/public/{}/{}",
-                        self.supabase_url, self.supabase_bucket, ruta_relativa
-                    );
-                }
+                .map_err(|e| format!("No se pudo conectar con Supabase Storage: {e}"))?;
+
+            if response.status().is_success() {
+                return Ok(format!(
+                    "{}/storage/v1/object/public/{}/{}",
+                    self.supabase_url, self.supabase_bucket, ruta_relativa
+                ));
             }
+
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "Supabase Storage rechazó la carga (HTTP {status}). Verifica el bucket '{}' y sus permisos. {body}",
+                self.supabase_bucket
+            ));
         }
 
-        let _ = fs::create_dir_all(format!("uploads/{}", carpeta));
+        // Respaldo únicamente para desarrollo local. En producción no se debe confirmar
+        // un archivo alojado en el disco efímero del contenedor.
+        let directorio = format!("uploads/{}", carpeta);
+        fs::create_dir_all(&directorio)
+            .map_err(|e| format!("No se pudo crear el directorio local de archivos: {e}"))?;
         let ruta_disco = format!("uploads/{}", ruta_relativa);
-        let _ = fs::write(&ruta_disco, bytes);
-        format!("{}/uploads/{}", self.public_base_url, ruta_relativa)
+        fs::write(&ruta_disco, bytes)
+            .map_err(|e| format!("No se pudo guardar el archivo localmente: {e}"))?;
+
+        Ok(format!("{}/uploads/{}", self.public_base_url, ruta_relativa))
     }
+
 }
 
 // ============================================================================
@@ -734,7 +945,7 @@ struct CrearProductoReq {
     tallas_stock: HashMap<String, u32>,
     #[serde(default)]
     colores: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "stock_por_color_talla")]
     colores_stock: HashMap<String, HashMap<String, u32>>,
     #[serde(default)]
     imagen_url: String,
@@ -752,6 +963,7 @@ struct ActualizarProductoReq {
     ultimas_unidades: Option<bool>,
     tallas_stock: Option<HashMap<String, u32>>,
     colores: Option<Vec<String>>,
+    #[serde(alias = "stock_por_color_talla")]
     colores_stock: Option<HashMap<String, HashMap<String, u32>>>,
     precio: Option<u64>,
     precio_descuento: Option<Option<u64>>,
@@ -788,6 +1000,8 @@ struct ReservaReq {
 
 #[derive(Deserialize)]
 struct ItemOrdenReq {
+    #[serde(default)]
+    reserva_id: Option<String>,
     producto_id: String,
     talla: String,
     #[serde(default)]
@@ -810,6 +1024,8 @@ struct CrearOrdenReq {
     direccion_envio: String,
     tipo_entrega: String,
     fecha_entrega_programada: String,
+    #[serde(default)]
+    valor_domicilio_cop: Option<u64>,
     canal: String,
     metodo_pago: String,
     #[serde(default)]
@@ -818,12 +1034,6 @@ struct CrearOrdenReq {
     es_combo_outfit: bool,
     #[serde(default)]
     cupon_aplicado: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct WebhookPagoReq {
-    numero_factura: String,
-    estado_transaccion: String,
 }
 
 #[derive(Deserialize)]
@@ -837,11 +1047,39 @@ struct AnularFacturaReq {
 }
 
 #[derive(Deserialize)]
+struct ActualizarLogisticaReq {
+    #[serde(default)]
+    estado_envio: Option<String>,
+    #[serde(default)]
+    transportadora: Option<String>,
+    #[serde(default)]
+    numero_guia: Option<String>,
+    #[serde(default)]
+    comprobante_url: Option<String>,
+    #[serde(default)]
+    estado_pago: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct CrearStaffReq {
     nombre: String,
+    #[serde(default = "default_cargo_staff")]
+    cargo: String,
     #[serde(default = "default_rol_vendedor")]
     rol: String,
     token_acceso: String,
+}
+
+#[derive(Deserialize)]
+struct ActualizarStaffReq {
+    #[serde(default)]
+    nombre: Option<String>,
+    #[serde(default)]
+    cargo: Option<String>,
+    #[serde(default)]
+    rol: Option<String>,
+    #[serde(default)]
+    token_acceso: Option<String>,
 }
 
 fn default_rol_vendedor() -> String {
@@ -1006,6 +1244,9 @@ fn validar_staff(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .trim();
+    if token.is_empty() {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let staff = state.staff.read().unwrap();
     if let Some(u) = staff.iter().find(|u| u.token_acceso == token) {
         if solo_admin && u.rol != "ADMIN" {
@@ -1076,27 +1317,17 @@ fn calcular_tarifa_envio(
 
 fn limpiar_reservas_vencidas(state: &AppState) {
     let ahora = Local::now().timestamp();
-    let mut reservas = state.reservas.write().unwrap();
-    let mut productos = state.productos.write().unwrap();
-    reservas.retain(|r| {
-        if r.expira_timestamp <= ahora {
-            if let Some(p) = productos.iter_mut().find(|p| p.id == r.producto_id) {
-                reintegrar_stock_producto(
-                    p,
-                    &r.talla,
-                    if r.color.trim().is_empty() {
-                        None
-                    } else {
-                        Some(r.color.as_str())
-                    },
-                    r.cantidad,
-                );
-            }
-            false
-        } else {
-            true
+    state.reservas.write().unwrap().retain(|r|r.expira_timestamp>ahora);
+}
+
+// Aplicar reservas solo sobre copias. El inventario físico cambia al vender.
+fn aplicar_reservas(p: &mut Producto, reservas: &[ReservaTemporal]) -> Result<(),String> {
+    for r in reservas {
+        if r.producto_id == p.id {
+            descontar_stock_producto(p,&r.talla,Some(&r.color),r.cantidad)?;
         }
-    });
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1105,19 +1336,24 @@ fn limpiar_reservas_vencidas(state: &AppState) {
 async fn health_check(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let total_clientes = state.clientes.read().unwrap().len();
     let total_productos = state.productos.read().unwrap().len();
+    let total_facturas = state.facturas.read().unwrap().len();
     Json(json!({
         "status": "ok",
         "servicio": "Urban Street Backend Rust",
-        "supabase_conectado": state.supabase_habilitado(),
+        "version_backend": "urban-sin-semillas-01",
+        "supabase_configurado": state.supabase_habilitado(),
         "total_productos": total_productos,
-        "total_clientes": total_clientes
+        "total_clientes": total_clientes,
+        "total_facturas": total_facturas
     }))
 }
 
 async fn listar_productos_publico(State(state): State<Arc<AppState>>) -> Json<Vec<Producto>> {
     limpiar_reservas_vencidas(&state);
     let prods = state.productos.read().unwrap();
-    let visibles: Vec<Producto> = prods.iter().filter(|p| p.activo).cloned().collect();
+    let mut visibles: Vec<Producto> = prods.iter().filter(|p| p.activo).cloned().collect();
+    let reservas=state.reservas.read().unwrap();
+    for p in &mut visibles {let _=aplicar_reservas(p,&reservas);}
     Json(visibles)
 }
 
@@ -1144,7 +1380,9 @@ async fn registrar_cliente_publico(
         req.registrado_por = "Tienda Web".to_string();
     }
     let cliente = upsert_cliente_en_memoria(&state, req);
-    state.guardar_cliente_supabase(&cliente).await;
+    if let Err(error) = state.guardar_cliente_supabase(&cliente).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar el cliente en Supabase: {error}")).into_response();
+    }
     (StatusCode::OK, Json(cliente)).into_response()
 }
 
@@ -1175,24 +1413,30 @@ async fn cotizar_envio(Json(req): Json<CotizarEnvioReq>) -> Json<CotizarEnvioRes
     ))
 }
 
+fn generar_token_reserva(state:&AppState)->Option<String>{
+    let n=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some(format!("RES-{:x}",Sha256::digest(format!("{}:{}",state.supabase_key,n).as_bytes())))
+}
+
 async fn reservar_talla_10min(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ReservaReq>,
 ) -> impl IntoResponse {
     limpiar_reservas_vencidas(&state);
+    let _guard=state.orden_lock.lock().await;
     let color_limpio = req.color.trim().to_string();
-    let mut prods = state.productos.write().unwrap();
-    if let Some(p) = prods
-        .iter_mut()
-        .find(|p| p.id == req.producto_id && p.activo)
+    let producto=state.productos.read().unwrap().iter().find(|p|p.id==req.producto_id && p.activo).cloned();
+    if let Some(p) = producto
     {
         let col_opt = if color_limpio.is_empty() {
             None
         } else {
             Some(color_limpio.as_str())
         };
-        if descontar_stock_producto(p, &req.talla, col_opt, req.cantidad).is_ok() {
-            let reserva_id = format!("RES-{}", Local::now().timestamp() % 100000);
+        let mut libre=p.clone();
+        if aplicar_reservas(&mut libre,&state.reservas.read().unwrap()).is_ok()
+           && descontar_stock_producto(&mut libre,&req.talla,col_opt,req.cantidad).is_ok() {
+            let reserva_id = match generar_token_reserva(&state) {Some(t)=>t,None=>return StatusCode::SERVICE_UNAVAILABLE.into_response()};
             state.reservas.write().unwrap().push(ReservaTemporal {
                 reserva_id: reserva_id.clone(),
                 producto_id: req.producto_id,
@@ -1221,64 +1465,89 @@ async fn crear_orden(
     headers: HeaderMap,
     Json(req): Json<CrearOrdenReq>,
 ) -> impl IntoResponse {
+    // Serializa el proceso de venta en esta instancia para evitar consecutivos repetidos.
+    let _orden_guard = state.orden_lock.lock().await;
     limpiar_reservas_vencidas(&state);
+
     if req.items.is_empty() {
         return (StatusCode::BAD_REQUEST, "El carrito está vacío.").into_response();
     }
+    if req.items.iter().any(|item| item.cantidad == 0) {
+        return (StatusCode::BAD_REQUEST, "La cantidad de cada prenda debe ser mayor que cero.").into_response();
+    }
+
     let vendedor_opt = validar_staff(&state, &headers, false).ok();
+    if req.metodo_pago=="TRANSFERENCIA_RECIBIDA" && vendedor_opt.is_none() {
+        return (StatusCode::FORBIDDEN,"Solo el personal puede confirmar transferencias.").into_response();
+    }
     let vendedor_nombre = vendedor_opt
         .as_ref()
         .map(|v| v.nombre.clone())
         .unwrap_or_else(|| "Tienda Web Oficial".to_string());
 
+    // Se trabaja sobre una copia: si una talla o color falla, no se descuenta stock
+    // parcialmente de las prendas anteriores del mismo carrito.
+    let productos_originales = state.productos.read().unwrap().clone();
+    let mut productos_candidatos = productos_originales.clone();
     let mut items_factura = Vec::new();
     let mut subtotal_prendas: u64 = 0;
     let mut total_prendas: u32 = 0;
-    let mut productos_modificados = Vec::new();
 
-    {
-        let mut prods = state.productos.write().unwrap();
-        for item in &req.items {
-            let p = match prods.iter_mut().find(|p| p.id == item.producto_id) {
-                Some(prod) => prod,
-                None => return (StatusCode::NOT_FOUND, "Producto no encontrado.").into_response(),
-            };
-            let color_limpio = item.color.trim().to_string();
-            let col_opt = if color_limpio.is_empty() {
-                None
-            } else {
-                Some(color_limpio.as_str())
-            };
-            if let Err(err_msg) = descontar_stock_producto(p, &item.talla, col_opt, item.cantidad) {
-                return (StatusCode::BAD_REQUEST, err_msg).into_response();
-            }
-
-            let precio_unit = p.precio_descuento.unwrap_or(p.precio);
-            subtotal_prendas += precio_unit * (item.cantidad as u64);
-            total_prendas += item.cantidad;
-            items_factura.push(ItemFactura {
-                producto_id: p.id.clone(),
-                nombre: p.nombre.clone(),
-                categoria: p.categoria.clone(),
-                talla: item.talla.clone(),
-                color: color_limpio,
-                cantidad: item.cantidad,
-                precio_unitario: precio_unit,
-            });
-            productos_modificados.push(p.clone());
+    let mut pendientes=state.reservas.read().unwrap().clone();
+    for item in &req.items {
+        if let Some(token)=item.reserva_id.as_deref().filter(|id| !id.is_empty()) {
+            let pos=pendientes.iter().position(|r|r.reserva_id==token && r.producto_id==item.producto_id &&
+                r.talla.trim()==item.talla.trim() && r.cantidad==item.cantidad &&
+                r.color.eq_ignore_ascii_case(item.color.trim()));
+            match pos {Some(i)=>{pendientes.remove(i);},None=>return (StatusCode::CONFLICT,"Reserva vencida o incompatible.").into_response()}
         }
+        let p = match productos_candidatos.iter_mut().find(|p| p.id == item.producto_id && p.activo) {
+            Some(prod) => prod,
+            None => return (StatusCode::NOT_FOUND, format!("Producto no encontrado o inactivo: {}", item.producto_id)).into_response(),
+        };
+
+        let color_limpio = item.color.trim().to_string();
+        let color_opt = if color_limpio.is_empty() { None } else { Some(color_limpio.as_str()) };
+        if let Err(error_stock) = descontar_stock_producto(p, &item.talla, color_opt, item.cantidad) {
+            return (StatusCode::BAD_REQUEST, error_stock).into_response();
+        }
+
+        if aplicar_reservas(&mut p.clone(),&pendientes).is_err(){
+            return (StatusCode::CONFLICT,"Hay unidades reservadas. Envía reserva_id o espera a que expire.").into_response();
+        }
+        let precio_unitario = p.precio_descuento.unwrap_or(p.precio);
+        subtotal_prendas = match subtotal_prendas.checked_add(precio_unitario.saturating_mul(item.cantidad as u64)) {
+            Some(total) => total,
+            None => return (StatusCode::BAD_REQUEST, "El valor de la venta supera el límite permitido.").into_response(),
+        };
+        total_prendas = total_prendas.saturating_add(item.cantidad);
+
+        items_factura.push(ItemFactura {
+            producto_id: p.id.clone(),
+            nombre: p.nombre.clone(),
+            categoria: p.categoria.clone(),
+            talla: item.talla.trim().to_string(),
+            color: color_limpio,
+            cantidad: item.cantidad,
+            precio_unitario,
+        });
     }
 
-    for p in productos_modificados {
-        state.guardar_producto_supabase(&p).await;
-    }
+    let productos_modificados: Vec<Producto> = productos_candidatos
+        .iter()
+        .filter(|producto| {
+            productos_originales
+                .iter()
+                .find(|original| original.id == producto.id)
+                .map(|original| original.tallas_stock != producto.tallas_stock || original.colores_stock != producto.colores_stock)
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
 
-    // Sincronizar automáticamente el cliente en Supabase CRM
-    if !req.cliente_nombre.trim().is_empty() && !req.cliente_whatsapp.trim().is_empty() {
-        let talla_habitual = items_factura
-            .first()
-            .map(|i| i.talla.clone())
-            .unwrap_or_default();
+    // Registrar/actualizar el cliente antes de enlazarlo con la factura.
+    let cliente_id_vinculado = if !req.cliente_nombre.trim().is_empty() && !req.cliente_whatsapp.trim().is_empty() {
+        let talla_habitual = items_factura.first().map(|i| i.talla.clone()).unwrap_or_default();
         let cli_auto = upsert_cliente_en_memoria(
             &state,
             CrearClienteReq {
@@ -1294,49 +1563,44 @@ async fn crear_orden(
                 genero_preferido: String::new(),
                 talla_preferida: talla_habitual,
                 notas: String::new(),
-                registrado_por: if req.canal == "WEB" {
-                    "Checkout Web".to_string()
-                } else {
-                    vendedor_nombre.clone()
-                },
+                registrado_por: if req.canal.eq_ignore_ascii_case("WEB") { "Checkout Web".to_string() } else { vendedor_nombre.clone() },
                 fecha_registro: None,
             },
         );
-        state.guardar_cliente_supabase(&cli_auto).await;
-    }
+        if let Err(error) = state.guardar_cliente_supabase(&cli_auto).await {
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar el cliente en Supabase: {error}")).into_response();
+        }
+        Some(cli_auto.id)
+    } else {
+        None
+    };
 
     let regla = state.regla_descuento.read().unwrap().clone();
-    let cupon_ok = req
-        .cupon_aplicado
+    let cupon_ok = req.cupon_aplicado
         .as_ref()
         .map(|c| !c.trim().is_empty() && c.trim().eq_ignore_ascii_case(&regla.codigo_cupon))
         .unwrap_or(false);
     let aplica_desc = regla.activa
-        && (cupon_ok
-            || total_prendas >= regla.cantidad_minima_prendas
-            || subtotal_prendas >= regla.monto_minimo_cop);
+        && (cupon_ok || total_prendas >= regla.cantidad_minima_prendas || subtotal_prendas >= regla.monto_minimo_cop);
     let descuento_cop = if aplica_desc {
         if regla.tipo_descuento == "MONTO_FIJO" {
             regla.valor_descuento.min(subtotal_prendas)
         } else {
-            (subtotal_prendas * regla.valor_descuento) / 100
+            (subtotal_prendas.saturating_mul(regla.valor_descuento)) / 100
         }
-    } else {
-        0
-    };
+    } else { 0 };
 
     let es_express = req.tipo_entrega.to_lowercase().contains("express");
     let cotizacion = calcular_tarifa_envio(&req.pais, &req.departamento, &req.ciudad, es_express);
     let envio_gratis = regla.activa
         && regla.envio_gratis_desde_cop > 0
-        && (subtotal_prendas - descuento_cop) >= regla.envio_gratis_desde_cop
+        && subtotal_prendas.saturating_sub(descuento_cop) >= regla.envio_gratis_desde_cop
         && !es_express;
-    let valor_domicilio = if envio_gratis {
-        0
-    } else {
-        cotizacion.valor_domicilio_cop
-    };
-    let total_pagado = subtotal_prendas.saturating_sub(descuento_cop) + valor_domicilio;
+    let valor_domicilio = req.valor_domicilio_cop.unwrap_or_else(|| {
+        if envio_gratis { 0 } else { cotizacion.valor_domicilio_cop }
+    });
+    let total_pagado = subtotal_prendas.saturating_sub(descuento_cop).saturating_add(valor_domicilio);
+
     let estado_pago = if req.metodo_pago == "CONTRAENTREGA" {
         "CONFIRMADO_CONTRAENTREGA".to_string()
     } else if req.metodo_pago == "TRANSFERENCIA_RECIBIDA" {
@@ -1345,56 +1609,91 @@ async fn crear_orden(
         "PENDIENTE_WOMPI".to_string()
     };
 
-    let detalle_items = items_factura
-        .iter()
-        .map(|i| {
-            if i.color.trim().is_empty() {
-                format!("{} ({}) x{}", i.nombre, i.talla, i.cantidad)
-            } else {
-                format!("{} [{}] ({}) x{}", i.nombre, i.color, i.talla, i.cantidad)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
+    let detalle_items = items_factura.iter().map(|item| {
+        if item.color.trim().is_empty() {
+            format!("{} ({}) x{}", item.nombre, item.talla, item.cantidad)
+        } else {
+            format!("{} [{}] ({}) x{}", item.nombre, item.color, item.talla, item.cantidad)
+        }
+    }).collect::<Vec<_>>().join(", ");
 
-    let factura = {
-        let mut facs = state.facturas.write().unwrap();
-        let consecutivo = facs.iter().map(|f| f.consecutivo).max().unwrap_or(0) + 1;
-        let nueva = FacturaAutomatica {
-            consecutivo,
-            numero_factura: format!("US-{:05}", consecutivo),
-            fecha_emision: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-            cliente_nombre: req.cliente_nombre,
-            cliente_whatsapp: req.cliente_whatsapp,
-            pais: req.pais,
-            departamento: req.departamento,
-            ciudad: req.ciudad,
-            direccion_envio: req.direccion_envio,
-            tipo_entrega: req.tipo_entrega,
-            fecha_entrega_programada: req.fecha_entrega_programada,
-            tiempo_estimado_entrega: cotizacion.tiempo_estimado,
-            canal_venta: req.canal,
-            vendedor_nombre,
-            metodo_pago: req.metodo_pago,
-            comprobante_url: req.comprobante_url,
-            items: items_factura,
-            detalle_items,
-            subtotal_prendas_cop: subtotal_prendas,
-            descuento_aplicado_cop: descuento_cop,
-            valor_domicilio_cop: valor_domicilio,
-            total_pagado_cop: total_pagado,
-            estado_pago,
-            despachado: false,
-            es_combo_outfit: req.es_combo_outfit || aplica_desc,
-            motivo_anulacion: None,
-            anulado_por: None,
-        };
-        facs.push(nueva.clone());
-        nueva
+    let consecutivo = state.facturas.read().unwrap().iter().map(|f| f.consecutivo).max().unwrap_or(0).saturating_add(1);
+    let factura = FacturaAutomatica {
+        consecutivo,
+        numero_factura: format!("FAC-US-{:04}", consecutivo),
+        fecha_emision: Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        cliente_id: cliente_id_vinculado,
+        cliente_nombre: req.cliente_nombre,
+        cliente_whatsapp: req.cliente_whatsapp,
+        cliente_correo: req.cliente_correo,
+        pais: req.pais,
+        departamento: req.departamento,
+        ciudad: req.ciudad,
+        direccion_envio: req.direccion_envio,
+        tipo_entrega: req.tipo_entrega,
+        fecha_entrega_programada: req.fecha_entrega_programada,
+        tiempo_estimado_entrega: cotizacion.tiempo_estimado,
+        canal_venta: req.canal,
+        vendedor_nombre,
+        metodo_pago: req.metodo_pago,
+        comprobante_url: req.comprobante_url,
+        items: items_factura,
+        detalle_items,
+        subtotal_prendas_cop: subtotal_prendas,
+        descuento_aplicado_cop: descuento_cop,
+        valor_domicilio_cop: valor_domicilio,
+        total_pagado_cop: total_pagado,
+        estado_pago,
+        despachado: false,
+        estado_envio: "POR_DESPACHAR".to_string(),
+        transportadora: None,
+        numero_guia: None,
+        es_combo_outfit: req.es_combo_outfit || aplica_desc,
+        motivo_anulacion: None,
+        anulado_por: None,
     };
 
-    state.guardar_factura_supabase(&factura).await;
-    (StatusCode::OK, Json(factura)).into_response()
+    // Primero confirma inventario en Supabase. Ante cualquier error se revierte lo ya
+    // escrito y la venta no se reporta como exitosa.
+    let mut productos_guardados: Vec<String> = Vec::new();
+    for producto in &productos_modificados {
+        if let Err(error) = state.guardar_producto_supabase(producto).await {
+            for id in &productos_guardados {
+                if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                    if let Err(error_reversion) = state.guardar_producto_supabase(original).await {
+                        eprintln!("🚨 No se pudo revertir inventario de {}: {}", id, error_reversion);
+                    }
+                }
+            }
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo persistir el inventario. La venta fue detenida: {error}")).into_response();
+        }
+        productos_guardados.push(producto.id.clone());
+    }
+
+    if let Err(error) = state.guardar_factura_supabase(&factura).await {
+        for id in &productos_guardados {
+            if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                if let Err(error_reversion) = state.guardar_producto_supabase(original).await {
+                    eprintln!("🚨 No se pudo revertir inventario de {} después de fallo de factura: {}", id, error_reversion);
+                }
+            }
+        }
+        return (StatusCode::BAD_GATEWAY, format!("No se confirmó la venta porque Supabase no guardó la factura: {error}")).into_response();
+    }
+
+    // La memoria se actualiza solamente después de confirmar la escritura principal.
+    {
+        let mut productos = state.productos.write().unwrap();
+        for producto_actualizado in &productos_modificados {
+            if let Some(producto) = productos.iter_mut().find(|p| p.id == producto_actualizado.id) {
+                *producto = producto_actualizado.clone();
+            }
+        }
+    }
+    state.reservas.write().unwrap().retain(|r|pendientes.iter().any(|x|x.reserva_id==r.reserva_id));
+    state.facturas.write().unwrap().push(factura.clone());
+
+    (StatusCode::CREATED, Json(factura)).into_response()
 }
 
 async fn iniciar_pago_wompi(
@@ -1417,7 +1716,6 @@ async fn iniciar_pago_wompi(
         || integrity.is_empty()
         || pub_key.contains("PEGA_AQUI")
         || integrity.contains("PEGA_AQUI");
-
     if llaves_placeholder {
         return (
             StatusCode::OK,
@@ -1435,7 +1733,6 @@ async fn iniciar_pago_wompi(
         "https://checkout.wompi.co/p/?public-key={}&currency=COP&amount-in-cents={}&reference={}&signature:integrity={}&redirect-url={}",
         pub_key, monto_centavos, fac.numero_factura, firma, redirect_url
     );
-
     (
         StatusCode::OK,
         Json(json!({
@@ -1450,6 +1747,11 @@ async fn verificar_wompi_tx(
     State(state): State<Arc<AppState>>,
     Path(tx_id): Path<String>,
 ) -> impl IntoResponse {
+    let tx_id = tx_id.trim();
+    if tx_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "Identificador de transacción vacío.").into_response();
+    }
+
     let wompi_env = env::var("WOMPI_ENV").unwrap_or_else(|_| "sandbox".to_string());
     let base_api = if wompi_env.eq_ignore_ascii_case("production") {
         "https://production.wompi.co/v1/transactions"
@@ -1458,114 +1760,428 @@ async fn verificar_wompi_tx(
     };
     let url = format!("{}/{}", base_api, tx_id);
 
-    if let Ok(resp) = state.http.get(&url).send().await {
-        if let Ok(data) = resp.json::<serde_json::Value>().await {
-            let status = data["data"]["status"].as_str().unwrap_or("");
-            let reference = data["data"]["reference"].as_str().unwrap_or("");
-            if !reference.is_empty() {
-                let nuevo_estado = if status == "APPROVED" {
-                    "PAGADO_WOMPI"
-                } else if status == "DECLINED" || status == "VOIDED" || status == "ERROR" {
-                    "RECHAZADO_WOMPI"
-                } else {
-                    "PENDIENTE_WOMPI"
-                };
+    let respuesta = match state.http.get(&url).send().await {
+        Ok(resp) => resp,
+        Err(error) => {
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo consultar Wompi: {error}")).into_response();
+        }
+    };
+    if !respuesta.status().is_success() {
+        let status = respuesta.status();
+        let cuerpo = respuesta.text().await.unwrap_or_default();
+        return (StatusCode::BAD_GATEWAY, format!("Wompi respondió HTTP {status}: {cuerpo}")).into_response();
+    }
+    let data = match respuesta.json::<serde_json::Value>().await {
+        Ok(valor) => valor,
+        Err(error) => return (StatusCode::BAD_GATEWAY, format!("Respuesta inválida de Wompi: {error}")).into_response(),
+    };
 
-                let mut fac_actualizada = None;
-                let mut devolver_stock = Vec::new();
-                {
-                    let mut facs = state.facturas.write().unwrap();
-                    if let Some(f) = facs.iter_mut().find(|f| f.numero_factura == reference) {
-                        if nuevo_estado == "RECHAZADO_WOMPI" && f.estado_pago != "RECHAZADO_WOMPI" {
-                            devolver_stock = f.items.clone();
-                        }
-                        f.estado_pago = nuevo_estado.to_string();
-                        fac_actualizada = Some(f.clone());
-                    }
-                }
+    let transaccion = match data.get("data") {
+        Some(valor) if valor.is_object() => valor,
+        _ => return (StatusCode::BAD_GATEWAY, "Wompi no devolvió los datos de la transacción.").into_response(),
+    };
+    let referencia = transaccion.get("reference").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let status = transaccion.get("status").and_then(|v| v.as_str()).unwrap_or("").trim().to_ascii_uppercase();
+    if referencia.is_empty() || status.is_empty() {
+        return (StatusCode::BAD_GATEWAY, "La respuesta de Wompi no contiene referencia o estado.").into_response();
+    }
 
-                if !devolver_stock.is_empty() {
-                    let mut prods_mod = Vec::new();
-                    {
-                        let mut prods = state.productos.write().unwrap();
-                        for it in devolver_stock {
-                            if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
-                                reintegrar_stock_producto(
-                                    p,
-                                    &it.talla,
-                                    if it.color.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(it.color.as_str())
-                                    },
-                                    it.cantidad,
-                                );
-                                prods_mod.push(p.clone());
-                            }
-                        }
-                    }
-                    for p in prods_mod {
-                        state.guardar_producto_supabase(&p).await;
-                    }
-                }
+    let estado_nuevo = match status.as_str() {
+        "APPROVED" => "PAGADO_WOMPI",
+        "DECLINED" | "VOIDED" | "ERROR" => "RECHAZADO_WOMPI",
+        _ => "PENDIENTE_WOMPI",
+    };
 
-                if let Some(f) = fac_actualizada {
-                    state.guardar_factura_supabase(&f).await;
-                    return (StatusCode::OK, Json(f)).into_response();
-                }
+    let _orden_guard = state.orden_lock.lock().await;
+    let factura_original = match state
+        .facturas
+        .read()
+        .unwrap()
+        .iter()
+        .find(|f| f.numero_factura == referencia)
+        .cloned()
+    {
+        Some(f) => f,
+        None => return (StatusCode::NOT_FOUND, "No existe factura asociada a la referencia Wompi.").into_response(),
+    };
+
+    if factura_original.estado_pago == "ANULADA" {
+        return (StatusCode::CONFLICT, "La factura está anulada y no puede modificarse desde Wompi.").into_response();
+    }
+
+    let moneda = transaccion.get("currency").and_then(|v| v.as_str()).unwrap_or("");
+    let monto_centavos = transaccion
+        .get("amount_in_cents")
+        .or_else(|| transaccion.get("amountInCents"))
+        .and_then(|v| v.as_u64());
+    let monto_esperado = factura_original.total_pagado_cop.checked_mul(100);
+    if moneda != "COP" || monto_centavos.is_none() || monto_centavos != monto_esperado {
+        return (StatusCode::BAD_REQUEST, "El monto o la moneda de Wompi no coincide con la factura.").into_response();
+    }
+
+    if factura_original.estado_pago == estado_nuevo {
+        return (StatusCode::OK, Json(factura_original)).into_response();
+    }
+    if factura_original.estado_pago == "PAGADO_ONLINE"
+        || factura_original.estado_pago == "PAGADO_WOMPI"
+        || factura_original.estado_pago == "PAGADO_TRANSFERENCIA"
+    {
+        return (StatusCode::CONFLICT, "La factura ya tiene un pago confirmado; no se aplicó otro estado.").into_response();
+    }
+    if factura_original.estado_pago == "RECHAZADO_WOMPI" || factura_original.estado_pago == "RECHAZADO" {
+        return (StatusCode::CONFLICT, "La transacción ya fue rechazada; no se puede reabrir la venta con el mismo pago.").into_response();
+    }
+
+    let mut factura_actualizada = factura_original.clone();
+    factura_actualizada.estado_pago = estado_nuevo.to_string();
+
+    let devolver_stock = estado_nuevo == "RECHAZADO_WOMPI"
+        && factura_original.estado_pago.starts_with("PENDIENTE");
+    let productos_originales = state.productos.read().unwrap().clone();
+    let mut productos_candidatos = productos_originales.clone();
+    if devolver_stock {
+        for item in &factura_original.items {
+            if let Some(producto) = productos_candidatos.iter_mut().find(|p| p.id == item.producto_id) {
+                reintegrar_stock_producto(
+                    producto,
+                    &item.talla,
+                    if item.color.trim().is_empty() { None } else { Some(item.color.as_str()) },
+                    item.cantidad,
+                );
             }
         }
     }
-    (StatusCode::NOT_FOUND, "Transacción no encontrada").into_response()
+
+    let productos_modificados: Vec<Producto> = productos_candidatos
+        .iter()
+        .filter(|producto| {
+            productos_originales
+                .iter()
+                .find(|original| original.id == producto.id)
+                .map(|original| {
+                    original.tallas_stock != producto.tallas_stock
+                        || original.colores_stock != producto.colores_stock
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    let mut productos_guardados: Vec<String> = Vec::new();
+    for producto in &productos_modificados {
+        if let Err(error) = state.guardar_producto_supabase(producto).await {
+            for id in &productos_guardados {
+                if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                    if let Err(reversion) = state.guardar_producto_supabase(original).await {
+                        eprintln!("🚨 No se pudo revertir producto {} tras consulta Wompi: {}", id, reversion);
+                    }
+                }
+            }
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo sincronizar inventario con Supabase: {error}")).into_response();
+        }
+        productos_guardados.push(producto.id.clone());
+    }
+
+    if let Err(error) = state.guardar_factura_supabase(&factura_actualizada).await {
+        for id in &productos_guardados {
+            if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                if let Err(reversion) = state.guardar_producto_supabase(original).await {
+                    eprintln!("🚨 No se pudo revertir producto {} después de fallo de factura Wompi: {}", id, reversion);
+                }
+            }
+        }
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo actualizar la factura en Supabase: {error}")).into_response();
+    }
+
+    {
+        let mut productos = state.productos.write().unwrap();
+        for actualizado in &productos_modificados {
+            if let Some(producto) = productos.iter_mut().find(|p| p.id == actualizado.id) {
+                *producto = actualizado.clone();
+            }
+        }
+    }
+    if let Some(factura) = state
+        .facturas
+        .write()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f.numero_factura == referencia)
+    {
+        *factura = factura_actualizada.clone();
+    }
+
+    (StatusCode::OK, Json(factura_actualizada)).into_response()
+}
+
+fn extraer_valor_propiedad_wompi(data: &serde_json::Value, ruta: &str) -> Option<String> {
+    let mut actual = data;
+    for segmento in ruta.split('.') {
+        actual = actual.get(segmento)?;
+    }
+
+    match actual {
+        serde_json::Value::String(valor) => Some(valor.clone()),
+        serde_json::Value::Number(valor) => Some(valor.to_string()),
+        serde_json::Value::Bool(valor) => Some(valor.to_string()),
+        _ => None,
+    }
+}
+
+fn checksum_wompi_igual(calculado: &str, recibido: &str) -> bool {
+    let a = calculado.trim().to_ascii_lowercase();
+    let b = recibido.trim().to_ascii_lowercase();
+    if a.len() != b.len() {
+        return false;
+    }
+
+    // Comparación de tiempo constante para evitar filtrar coincidencias parciales.
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acumulado, (x, y)| acumulado | (x ^ y))
+        == 0
 }
 
 async fn webhook_pagos_local(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<WebhookPagoReq>,
+    headers: HeaderMap,
+    Json(evento): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    let mut fac_opt = None;
-    let mut devolver_stock = Vec::new();
+    let secreto_eventos = env::var("WOMPI_EVENTS_SECRET").unwrap_or_default();
+    if secreto_eventos.trim().is_empty() {
+        eprintln!("🚨 WOMPI_EVENTS_SECRET no está configurado; se rechazó el webhook por seguridad.");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Webhook deshabilitado: configura WOMPI_EVENTS_SECRET en el backend.",
+        )
+            .into_response();
+    }
+
+    if evento.get("event").and_then(|v| v.as_str()) != Some("transaction.updated") {
+        // Los demás eventos de Wompi no afectan el registro de ventas de esta tienda.
+        return (StatusCode::OK, Json(json!({ "recibido": true, "procesado": false })))
+            .into_response();
+    }
+
+    let data = match evento.get("data") {
+        Some(valor) if valor.is_object() => valor,
+        _ => return (StatusCode::BAD_REQUEST, "Evento Wompi sin objeto data.").into_response(),
+    };
+    let firma = match evento.get("signature") {
+        Some(valor) if valor.is_object() => valor,
+        _ => return (StatusCode::UNAUTHORIZED, "Evento Wompi sin firma.").into_response(),
+    };
+    let propiedades = match firma.get("properties").and_then(|v| v.as_array()) {
+        Some(lista) if !lista.is_empty() => lista,
+        _ => return (StatusCode::UNAUTHORIZED, "Firma Wompi sin propiedades verificables.").into_response(),
+    };
+    let timestamp = match evento.get("timestamp") {
+        Some(valor) if valor.is_number() => valor.to_string(),
+        _ => return (StatusCode::UNAUTHORIZED, "Evento Wompi sin timestamp válido.").into_response(),
+    };
+
+    let mut cadena_firma = String::new();
+    for propiedad in propiedades {
+        let ruta = match propiedad.as_str() {
+            Some(valor) if !valor.trim().is_empty() => valor,
+            _ => return (StatusCode::UNAUTHORIZED, "Propiedad inválida en la firma Wompi.").into_response(),
+        };
+        let valor = match extraer_valor_propiedad_wompi(data, ruta) {
+            Some(valor) => valor,
+            None => return (StatusCode::UNAUTHORIZED, format!("No se pudo validar la propiedad firmada: {ruta}")).into_response(),
+        };
+        cadena_firma.push_str(&valor);
+    }
+    cadena_firma.push_str(&timestamp);
+    cadena_firma.push_str(secreto_eventos.trim());
+
+    let mut hasher = Sha256::new();
+    hasher.update(cadena_firma.as_bytes());
+    let checksum_calculado = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{:02X}", byte))
+        .collect::<String>();
+
+    let checksum_header = headers
+        .get("X-Event-Checksum")
+        .and_then(|valor| valor.to_str().ok())
+        .unwrap_or("");
+    let checksum_body = firma.get("checksum").and_then(|v| v.as_str()).unwrap_or("");
+    let checksum_recibido = if !checksum_header.trim().is_empty() {
+        checksum_header
+    } else {
+        checksum_body
+    };
+    if checksum_recibido.trim().is_empty()
+        || !checksum_wompi_igual(&checksum_calculado, checksum_recibido)
     {
-        let mut facs = state.facturas.write().unwrap();
-        if let Some(f) = facs.iter_mut().find(|f| f.numero_factura == req.numero_factura) {
-            if req.estado_transaccion == "APPROVED" {
-                f.estado_pago = "PAGADO_ONLINE".to_string();
-            } else {
-                f.estado_pago = "RECHAZADO".to_string();
-                devolver_stock = f.items.clone();
+        eprintln!("🚨 Firma de webhook Wompi inválida. Evento rechazado.");
+        return (StatusCode::UNAUTHORIZED, "Firma de evento Wompi inválida.").into_response();
+    }
+
+    let transaccion = match data.get("transaction") {
+        Some(valor) if valor.is_object() => valor,
+        _ => return (StatusCode::BAD_REQUEST, "Evento sin data.transaction.").into_response(),
+    };
+    let referencia = transaccion
+        .get("reference")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let estado_transaccion = transaccion
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    if referencia.is_empty() || estado_transaccion.is_empty() {
+        return (StatusCode::BAD_REQUEST, "La transacción no contiene referencia o estado.").into_response();
+    }
+
+    let estado_nuevo = match estado_transaccion.as_str() {
+        "APPROVED" => "PAGADO_ONLINE",
+        "DECLINED" | "VOIDED" | "ERROR" => "RECHAZADO_WOMPI",
+        _ => {
+            return (
+                StatusCode::OK,
+                Json(json!({ "recibido": true, "procesado": false, "estado": estado_transaccion })),
+            )
+                .into_response();
+        }
+    };
+
+    // Las notificaciones pueden repetirse. La misma factura no puede devolver stock
+    // dos veces por un reintento automático del webhook.
+    let _orden_guard = state.orden_lock.lock().await;
+    let factura_original = match state
+        .facturas
+        .read()
+        .unwrap()
+        .iter()
+        .find(|f| f.numero_factura == referencia)
+        .cloned()
+    {
+        Some(f) => f,
+        None => return (StatusCode::NOT_FOUND, "Factura no encontrada para la referencia Wompi.").into_response(),
+    };
+
+    if factura_original.estado_pago == "ANULADA" {
+        return (StatusCode::CONFLICT, "La factura está anulada y no puede modificarse desde el webhook.").into_response();
+    }
+
+    let moneda = transaccion.get("currency").and_then(|v| v.as_str()).unwrap_or("");
+    let monto_centavos = transaccion
+        .get("amount_in_cents")
+        .or_else(|| transaccion.get("amountInCents"))
+        .and_then(|v| v.as_u64());
+    let monto_esperado = factura_original.total_pagado_cop.checked_mul(100);
+    if moneda != "COP" || monto_centavos.is_none() || monto_centavos != monto_esperado {
+        return (
+            StatusCode::BAD_REQUEST,
+            "El monto o la moneda de la transacción no coincide con la factura.",
+        )
+            .into_response();
+    }
+
+    if factura_original.estado_pago == estado_nuevo {
+        return (StatusCode::OK, Json(factura_original)).into_response();
+    }
+    if factura_original.estado_pago == "PAGADO_ONLINE"
+        || factura_original.estado_pago == "PAGADO_WOMPI"
+        || factura_original.estado_pago == "PAGADO_TRANSFERENCIA"
+    {
+        return (StatusCode::CONFLICT, "La factura ya tiene un pago confirmado; no se aplicó el evento.").into_response();
+    }
+    if factura_original.estado_pago == "RECHAZADO_WOMPI" || factura_original.estado_pago == "RECHAZADO" {
+        return (StatusCode::CONFLICT, "La transacción ya fue rechazada; no se puede reabrir la venta con el mismo pago.").into_response();
+    }
+
+    let mut factura_actualizada = factura_original.clone();
+    factura_actualizada.estado_pago = estado_nuevo.to_string();
+
+    let devolver_stock = estado_nuevo == "RECHAZADO_WOMPI"
+        && factura_original.estado_pago.starts_with("PENDIENTE");
+    let productos_originales = state.productos.read().unwrap().clone();
+    let mut productos_candidatos = productos_originales.clone();
+
+    if devolver_stock {
+        for item in &factura_original.items {
+            if let Some(producto) = productos_candidatos
+                .iter_mut()
+                .find(|p| p.id == item.producto_id)
+            {
+                reintegrar_stock_producto(
+                    producto,
+                    &item.talla,
+                    if item.color.trim().is_empty() { None } else { Some(item.color.as_str()) },
+                    item.cantidad,
+                );
             }
-            fac_opt = Some(f.clone());
         }
     }
-    if !devolver_stock.is_empty() {
-        let mut prods_mod = Vec::new();
-        {
-            let mut prods = state.productos.write().unwrap();
-            for it in devolver_stock {
-                if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
-                    reintegrar_stock_producto(
-                        p,
-                        &it.talla,
-                        if it.color.trim().is_empty() {
-                            None
-                        } else {
-                            Some(it.color.as_str())
-                        },
-                        it.cantidad,
-                    );
-                    prods_mod.push(p.clone());
+
+    let productos_modificados: Vec<Producto> = productos_candidatos
+        .iter()
+        .filter(|producto| {
+            productos_originales
+                .iter()
+                .find(|original| original.id == producto.id)
+                .map(|original| {
+                    original.tallas_stock != producto.tallas_stock
+                        || original.colores_stock != producto.colores_stock
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    let mut productos_guardados: Vec<String> = Vec::new();
+    for producto in &productos_modificados {
+        if let Err(error) = state.guardar_producto_supabase(producto).await {
+            for id in &productos_guardados {
+                if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                    if let Err(reversion) = state.guardar_producto_supabase(original).await {
+                        eprintln!("🚨 No se pudo revertir producto {} tras fallo del webhook: {}", id, reversion);
+                    }
+                }
+            }
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo actualizar el inventario desde el webhook: {error}")).into_response();
+        }
+        productos_guardados.push(producto.id.clone());
+    }
+
+    if let Err(error) = state.guardar_factura_supabase(&factura_actualizada).await {
+        for id in &productos_guardados {
+            if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                if let Err(reversion) = state.guardar_producto_supabase(original).await {
+                    eprintln!("🚨 No se pudo revertir producto {} después de fallo de factura: {}", id, reversion);
                 }
             }
         }
-        for p in prods_mod {
-            state.guardar_producto_supabase(&p).await;
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo persistir el estado de pago enviado por Wompi: {error}")).into_response();
+    }
+
+    {
+        let mut productos = state.productos.write().unwrap();
+        for actualizado in &productos_modificados {
+            if let Some(producto) = productos.iter_mut().find(|p| p.id == actualizado.id) {
+                *producto = actualizado.clone();
+            }
         }
     }
-    if let Some(f) = fac_opt {
-        state.guardar_factura_supabase(&f).await;
-        return (StatusCode::OK, Json(f)).into_response();
+    if let Some(factura) = state
+        .facturas
+        .write()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f.numero_factura == referencia)
+    {
+        *factura = factura_actualizada.clone();
     }
-    (StatusCode::NOT_FOUND, "Factura no encontrada").into_response()
+
+    (StatusCode::OK, Json(factura_actualizada)).into_response()
 }
 
 fn es_categoria_jean(categoria: &str, nombre: &str) -> bool {
@@ -1669,7 +2285,6 @@ async fn bot_whatsapp_ia(
             let gen_ok = genero_req == "Todos"
                 || p.genero.eq_ignore_ascii_case(&genero_req)
                 || p.genero.eq_ignore_ascii_case("Unisex");
-
             let busca_jean =
                 msg_low.contains("jean") || msg_low.contains("pantal") || msg_low.contains("cargo");
             let busca_top = msg_low.contains("camis")
@@ -1679,7 +2294,6 @@ async fn bot_whatsapp_ia(
                 || msg_low.contains("blusa")
                 || msg_low.contains("vestido");
             let es_jean = es_categoria_jean(&p.categoria, &p.nombre);
-
             let cat_ok = if busca_jean && !busca_top {
                 es_jean
             } else if busca_top && !busca_jean {
@@ -1687,7 +2301,6 @@ async fn bot_whatsapp_ia(
             } else {
                 true
             };
-
             let colores_txt = p.colores.join(" ").to_lowercase();
             let texto_prod =
                 format!("{} {} {} {}", p.nombre, p.categoria, p.descripcion, colores_txt)
@@ -1697,7 +2310,6 @@ async fn bot_whatsapp_ia(
             } else {
                 true
             };
-
             gen_ok && cat_ok && color_ok
         })
         .cloned()
@@ -1781,17 +2393,20 @@ async fn postular_empleo(
     let mut nombre_archivo = String::new();
 
     while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        if name == "cv" {
+        let field_name = field.name().unwrap_or("").to_string();
+        if field_name == "cv" {
             nombre_archivo = field.file_name().unwrap_or("hoja_de_vida.pdf").to_string();
             let content_type = field.content_type().unwrap_or("application/pdf").to_string();
-            if let Ok(bytes) = field.bytes().await {
-                archivo_url = state
-                    .subir_archivo_storage("cvs", &nombre_archivo, bytes.to_vec(), &content_type)
-                    .await;
-            }
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes,
+                Err(error) => return (StatusCode::BAD_REQUEST, format!("No se pudo leer el archivo: {error}")).into_response(),
+            };
+            archivo_url = match state.subir_archivo_storage("cvs", &nombre_archivo, bytes.to_vec(), &content_type).await {
+                Ok(url) => url,
+                Err(error) => return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar la hoja de vida: {error}")).into_response(),
+            };
         } else if let Ok(txt) = field.text().await {
-            match name.as_str() {
+            match field_name.as_str() {
                 "nombre_completo" => nombre = txt,
                 "ciudad" => ciudad = txt,
                 "whatsapp" => whatsapp = txt,
@@ -1800,23 +2415,30 @@ async fn postular_empleo(
         }
     }
 
-    let radicado = format!("CV-{:04}", Local::now().timestamp() % 10000);
+    if nombre.trim().is_empty() || whatsapp.trim().is_empty() || archivo_url.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "Nombre, WhatsApp y hoja de vida son obligatorios.").into_response();
+    }
+
+    let radicado = format!("CV-{}-{:04}", Local::now().format("%y%m%d%H%M%S"), Local::now().timestamp_subsec_millis());
     let post = PostulacionEmpleo {
         id: radicado.clone(),
         fecha: Local::now().format("%Y-%m-%d %H:%M").to_string(),
-        nombre_completo: nombre,
-        ciudad,
-        whatsapp,
+        nombre_completo: nombre.trim().to_string(),
+        ciudad: ciudad.trim().to_string(),
+        whatsapp: whatsapp.trim().to_string(),
         cv_url: archivo_url,
         nombre_archivo,
     };
-    state.postulaciones.write().unwrap().push(post.clone());
-    state.guardar_postulacion_supabase(&post).await;
-    (StatusCode::OK, Json(json!({ "radicado": radicado }))).into_response()
+
+    if let Err(error) = state.guardar_postulacion_supabase(&post).await {
+        return (StatusCode::BAD_GATEWAY, format!("El archivo se cargó, pero no se pudo registrar la postulación: {error}")).into_response();
+    }
+    state.postulaciones.write().unwrap().push(post);
+    (StatusCode::CREATED, Json(json!({ "radicado": radicado }))).into_response()
 }
 
 // ============================================================================
-// HANDLERS STAFF Y ADMINISTRACIÓN (CLIENTES, CATÁLOGO, COLECCIÓN, EQUIPO)
+// HANDLERS STAFF Y ADMINISTRACIÓN
 // ============================================================================
 async fn staff_login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     match validar_staff(&state, &headers, false) {
@@ -1854,8 +2476,12 @@ async fn staff_crear_cliente(
     if req.registrado_por.trim().is_empty() {
         req.registrado_por = user.nombre;
     }
+    let clientes_antes = state.clientes.read().unwrap().clone();
     let cliente = upsert_cliente_en_memoria(&state, req);
-    state.guardar_cliente_supabase(&cliente).await;
+    if let Err(error) = state.guardar_cliente_supabase(&cliente).await {
+        *state.clientes.write().unwrap() = clientes_antes;
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar el cliente en Supabase: {error}")).into_response();
+    }
     (StatusCode::OK, Json(cliente)).into_response()
 }
 
@@ -1868,6 +2494,7 @@ async fn staff_actualizar_cliente(
     if let Err(c) = validar_staff(&state, &headers, false) {
         return c.into_response();
     }
+    let clientes_antes = state.clientes.read().unwrap().clone();
     let actualizado = {
         let mut clientes = state.clientes.write().unwrap();
         if let Some(c) = clientes.iter_mut().find(|c| c.id == id) {
@@ -1892,7 +2519,10 @@ async fn staff_actualizar_cliente(
         }
     };
     if let Some(c) = actualizado {
-        state.guardar_cliente_supabase(&c).await;
+        if let Err(error) = state.guardar_cliente_supabase(&c).await {
+            *state.clientes.write().unwrap() = clientes_antes;
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo actualizar el cliente en Supabase: {error}")).into_response();
+        }
         return (StatusCode::OK, Json(c)).into_response();
     }
     (StatusCode::NOT_FOUND, "Cliente no encontrado").into_response()
@@ -1906,8 +2536,10 @@ async fn staff_eliminar_cliente(
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
+    if let Err(error) = state.eliminar_cliente_supabase(&id).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo eliminar el cliente en Supabase: {error}")).into_response();
+    }
     state.clientes.write().unwrap().retain(|c| c.id != id);
-    state.eliminar_cliente_supabase(&id).await;
     StatusCode::OK.into_response()
 }
 
@@ -1927,9 +2559,14 @@ async fn admin_crear_producto(
     headers: HeaderMap,
     Json(req): Json<CrearProductoReq>,
 ) -> impl IntoResponse {
+    let _guard=state.orden_lock.lock().await;
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
+    if req.nombre.trim().is_empty() || req.categoria.trim().is_empty() || req.precio == 0 {
+        return (StatusCode::BAD_REQUEST, "Nombre, categoría y precio válido son obligatorios.").into_response();
+    }
+
     let mut imagenes = req.imagenes;
     let mut imagen_url = req.imagen_url;
     if imagenes.is_empty() && !imagen_url.is_empty() {
@@ -1937,35 +2574,32 @@ async fn admin_crear_producto(
     } else if !imagenes.is_empty() && imagen_url.is_empty() {
         imagen_url = imagenes[0].clone();
     }
-
     let (colores, colores_stock, tallas_stock) =
         consolidar_stock_desde_colores(&req.tallas_stock, &req.colores, &req.colores_stock);
 
-    let nuevo = {
-        let mut prods = state.productos.write().unwrap();
-        let id = format!("US-PROD-{:04}", Local::now().timestamp() % 10000);
-        let p = Producto {
-            id,
-            nombre: req.nombre,
-            descripcion: req.descripcion,
-            categoria: req.categoria,
-            genero: req.genero,
-            precio: req.precio,
-            precio_descuento: req.precio_descuento,
-            es_drop_exclusivo: req.es_drop_exclusivo,
-            activo: true,
-            ultimas_unidades: req.ultimas_unidades,
-            tallas_stock,
-            colores,
-            colores_stock,
-            imagen_url,
-            imagenes,
-        };
-        prods.push(p.clone());
-        p
+    let nuevo = Producto {
+        id: format!("US-PROD-{}-{:04}", Local::now().format("%y%m%d%H%M%S"), Local::now().timestamp_subsec_millis()),
+        nombre: req.nombre.trim().to_string(),
+        descripcion: req.descripcion,
+        categoria: req.categoria.trim().to_string(),
+        genero: req.genero,
+        precio: req.precio,
+        precio_descuento: req.precio_descuento,
+        es_drop_exclusivo: req.es_drop_exclusivo,
+        activo: true,
+        ultimas_unidades: req.ultimas_unidades,
+        tallas_stock,
+        colores,
+        colores_stock,
+        imagen_url,
+        imagenes,
     };
-    state.guardar_producto_supabase(&nuevo).await;
-    (StatusCode::OK, Json(nuevo)).into_response()
+
+    if let Err(error) = state.guardar_producto_supabase(&nuevo).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar el producto en Supabase: {error}")).into_response();
+    }
+    state.productos.write().unwrap().push(nuevo.clone());
+    (StatusCode::CREATED, Json(nuevo)).into_response()
 }
 
 async fn admin_actualizar_producto(
@@ -1974,69 +2608,54 @@ async fn admin_actualizar_producto(
     Path(id): Path<String>,
     Json(req): Json<ActualizarProductoReq>,
 ) -> impl IntoResponse {
+    let _guard=state.orden_lock.lock().await;
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
-    let actualizado = {
-        let mut prods = state.productos.write().unwrap();
-        if let Some(p) = prods.iter_mut().find(|p| p.id == id) {
-            if let Some(nom) = req.nombre {
-                p.nombre = nom;
-            }
-            if let Some(desc) = req.descripcion {
-                p.descripcion = desc;
-            }
-            if let Some(cat) = req.categoria {
-                p.categoria = cat;
-            }
-            if let Some(gen) = req.genero {
-                p.genero = gen;
-            }
-            if let Some(act) = req.activo {
-                p.activo = act;
-            }
-            if let Some(ult) = req.ultimas_unidades {
-                p.ultimas_unidades = ult;
-            }
-            if let Some(st) = req.tallas_stock {
-                p.tallas_stock = st;
-            }
-            if req.colores.is_some() || req.colores_stock.is_some() {
-                let cols_in = req.colores.unwrap_or_else(|| p.colores.clone());
-                let col_stock_in = req.colores_stock.unwrap_or_else(|| p.colores_stock.clone());
-                let (cols, col_stock, tallas_acc) =
-                    consolidar_stock_desde_colores(&p.tallas_stock, &cols_in, &col_stock_in);
-                p.colores = cols;
-                p.colores_stock = col_stock;
-                if !tallas_acc.is_empty() {
-                    p.tallas_stock = tallas_acc;
-                }
-            }
-            if let Some(pr) = req.precio {
-                p.precio = pr;
-            }
-            if let Some(pd) = req.precio_descuento {
-                p.precio_descuento = pd;
-            }
-            if let Some(imgs) = req.imagenes {
-                p.imagenes = imgs.clone();
-                if req.imagen_url.is_none() {
-                    p.imagen_url = imgs.first().cloned().unwrap_or_default();
-                }
-            }
-            if let Some(img) = req.imagen_url {
-                p.imagen_url = img;
-            }
-            Some(p.clone())
-        } else {
-            None
-        }
+
+    let original = match state.productos.read().unwrap().iter().find(|p| p.id == id).cloned() {
+        Some(producto) => producto,
+        None => return (StatusCode::NOT_FOUND, "Producto no encontrado").into_response(),
     };
-    if let Some(p) = actualizado {
-        state.guardar_producto_supabase(&p).await;
-        return (StatusCode::OK, Json(p)).into_response();
+    let mut actualizado = original.clone();
+
+    if let Some(nombre) = req.nombre { actualizado.nombre = nombre; }
+    if let Some(descripcion) = req.descripcion { actualizado.descripcion = descripcion; }
+    if let Some(categoria) = req.categoria { actualizado.categoria = categoria; }
+    if let Some(genero) = req.genero { actualizado.genero = genero; }
+    if let Some(activo) = req.activo { actualizado.activo = activo; }
+    if let Some(ultimas) = req.ultimas_unidades { actualizado.ultimas_unidades = ultimas; }
+    if let Some(stock) = req.tallas_stock { actualizado.tallas_stock = stock; }
+
+    if req.colores.is_some() || req.colores_stock.is_some() {
+        let colores_entrada = req.colores.unwrap_or_else(|| actualizado.colores.clone());
+        let stock_colores_entrada = req.colores_stock.unwrap_or_else(|| actualizado.colores_stock.clone());
+        let (colores, stock_colores, totales) = consolidar_stock_desde_colores(
+            &actualizado.tallas_stock,
+            &colores_entrada,
+            &stock_colores_entrada,
+        );
+        actualizado.colores = colores;
+        actualizado.colores_stock = stock_colores;
+        if !totales.is_empty() { actualizado.tallas_stock = totales; }
     }
-    (StatusCode::NOT_FOUND, "Producto no encontrado").into_response()
+
+    if let Some(precio) = req.precio { actualizado.precio = precio; }
+    if let Some(precio_descuento) = req.precio_descuento { actualizado.precio_descuento = precio_descuento; }
+    if let Some(imagenes) = req.imagenes {
+        actualizado.imagenes = imagenes.clone();
+        if req.imagen_url.is_none() { actualizado.imagen_url = imagenes.first().cloned().unwrap_or_default(); }
+    }
+    if let Some(imagen) = req.imagen_url { actualizado.imagen_url = imagen; }
+
+    if let Err(error) = state.guardar_producto_supabase(&actualizado).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo actualizar el producto en Supabase: {error}")).into_response();
+    }
+
+    if let Some(producto) = state.productos.write().unwrap().iter_mut().find(|p| p.id == id) {
+        *producto = actualizado.clone();
+    }
+    (StatusCode::OK, Json(actualizado)).into_response()
 }
 
 async fn admin_eliminar_producto(
@@ -2044,11 +2663,14 @@ async fn admin_eliminar_producto(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    let _guard=state.orden_lock.lock().await;
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
+    if let Err(error) = state.eliminar_producto_supabase(&id).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo eliminar el producto en Supabase: {error}")).into_response();
+    }
     state.productos.write().unwrap().retain(|p| p.id != id);
-    state.eliminar_producto_supabase(&id).await;
     StatusCode::OK.into_response()
 }
 
@@ -2069,10 +2691,10 @@ async fn admin_upload_media(
             "imagen"
         };
         if let Ok(bytes) = field.bytes().await {
-            let url = state
-                .subir_archivo_storage("productos", &nombre, bytes.to_vec(), &content_type)
-                .await;
-            return (StatusCode::OK, Json(json!({ "url": url, "tipo": tipo }))).into_response();
+            return match state.subir_archivo_storage("productos", &nombre, bytes.to_vec(), &content_type).await {
+                Ok(url) => (StatusCode::OK, Json(json!({ "url": url, "tipo": tipo }))).into_response(),
+                Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+            };
         }
     }
     (StatusCode::BAD_REQUEST, "No se recibió archivo").into_response()
@@ -2090,10 +2712,10 @@ async fn staff_upload_comprobante(
         let nombre = field.file_name().unwrap_or("comprobante.jpg").to_string();
         let content_type = field.content_type().unwrap_or("image/jpeg").to_string();
         if let Ok(bytes) = field.bytes().await {
-            let url = state
-                .subir_archivo_storage("comprobantes", &nombre, bytes.to_vec(), &content_type)
-                .await;
-            return (StatusCode::OK, Json(json!({ "url": url }))).into_response();
+            return match state.subir_archivo_storage("comprobantes", &nombre, bytes.to_vec(), &content_type).await {
+                Ok(url) => (StatusCode::OK, Json(json!({ "url": url }))).into_response(),
+                Err(error) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response(),
+            };
         }
     }
     (StatusCode::BAD_REQUEST, "No se recibió comprobante").into_response()
@@ -2107,8 +2729,10 @@ async fn admin_actualizar_coleccion(
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
+    if let Err(error) = state.guardar_config_supabase("coleccion", &nueva).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar la colección en Supabase: {error}")).into_response();
+    }
     *state.coleccion.write().unwrap() = nueva.clone();
-    state.guardar_config_supabase("coleccion", &nueva).await;
     (StatusCode::OK, Json(nueva)).into_response()
 }
 
@@ -2120,8 +2744,10 @@ async fn admin_actualizar_descuento(
     if let Err(c) = validar_staff(&state, &headers, true) {
         return c.into_response();
     }
+    if let Err(error) = state.guardar_config_supabase("regla_descuento", &nueva).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar la regla de descuento en Supabase: {error}")).into_response();
+    }
     *state.regla_descuento.write().unwrap() = nueva.clone();
-    state.guardar_config_supabase("regla_descuento", &nueva).await;
     (StatusCode::OK, Json(nueva)).into_response()
 }
 
@@ -2140,42 +2766,99 @@ async fn admin_crear_vendedor(
     headers: HeaderMap,
     Json(req): Json<CrearStaffReq>,
 ) -> impl IntoResponse {
-    if let Err(c) = validar_staff(&state, &headers, true) {
-        return c.into_response();
-    }
+    if let Err(c) = validar_staff(&state, &headers, true) { return c.into_response(); }
+
     let nombre = req.nombre.trim().to_string();
     let token_acceso = req.token_acceso.trim().to_string();
-    let rol = if req.rol.trim().eq_ignore_ascii_case("ADMIN") {
-        "ADMIN".to_string()
-    } else {
-        "VENDEDOR".to_string()
-    };
+    let rol = if req.rol.trim().eq_ignore_ascii_case("ADMIN") { "ADMIN".to_string() } else { "VENDEDOR".to_string() };
+    let cargo = if req.cargo.trim().is_empty() {
+        if rol == "ADMIN" { "Administrador General".to_string() } else { "Asesor Comercial".to_string() }
+    } else { req.cargo.trim().to_string() };
 
     if nombre.is_empty() || token_acceso.is_empty() {
         return (StatusCode::BAD_REQUEST, "Nombre y clave obligatorios").into_response();
     }
+    if state.staff.read().unwrap().iter().any(|u| u.token_acceso == token_acceso) {
+        return (StatusCode::CONFLICT, "Esa clave ya está asignada a otro usuario").into_response();
+    }
 
-    let nuevo = {
-        let mut staff = state.staff.write().unwrap();
-        if staff.iter().any(|u| u.token_acceso == token_acceso) {
-            return (
-                StatusCode::CONFLICT,
-                "Esa clave ya está asignada a otro usuario",
-            )
-                .into_response();
-        }
-        let u = UsuarioStaff {
-            id: format!("STF-{:04}", Local::now().timestamp() % 10000),
-            nombre,
-            rol,
-            token_acceso,
-        };
-        staff.push(u.clone());
-        u
+    let nuevo = UsuarioStaff {
+        id: format!("STF-{}-{:04}", Local::now().format("%y%m%d%H%M%S"), Local::now().timestamp_subsec_millis()),
+        nombre,
+        cargo,
+        rol,
+        token_acceso,
     };
 
-    state.guardar_staff_supabase(&nuevo).await;
-    (StatusCode::OK, Json(nuevo)).into_response()
+    if let Err(error) = state.guardar_staff_supabase(&nuevo).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo guardar el usuario staff en Supabase: {error}")).into_response();
+    }
+    state.staff.write().unwrap().push(nuevo.clone());
+    (StatusCode::CREATED, Json(nuevo)).into_response()
+}
+
+async fn admin_actualizar_vendedor(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ActualizarStaffReq>,
+) -> impl IntoResponse {
+    if let Err(c) = validar_staff(&state, &headers, true) {
+        return c.into_response();
+    }
+
+    let staff_antes = state.staff.read().unwrap().clone();
+    let actualizado = {
+        let mut staff = state.staff.write().unwrap();
+        if let Some(nuevo_tok) = &req.token_acceso {
+            let t = nuevo_tok.trim();
+            if !t.is_empty() && staff.iter().any(|u| u.id != id && u.token_acceso == t) {
+                return (
+                    StatusCode::CONFLICT,
+                    "Esa clave ya está asignada a otro usuario",
+                )
+                    .into_response();
+            }
+        }
+        if let Some(u) = staff.iter_mut().find(|u| u.id == id) {
+            if let Some(nom) = req.nombre {
+                if !nom.trim().is_empty() {
+                    u.nombre = nom.trim().to_string();
+                }
+            }
+            if let Some(car) = req.cargo {
+                if !car.trim().is_empty() {
+                    u.cargo = car.trim().to_string();
+                }
+            }
+            if let Some(r) = req.rol {
+                if !r.trim().is_empty() {
+                    u.rol = if r.trim().eq_ignore_ascii_case("ADMIN") {
+                        "ADMIN".to_string()
+                    } else {
+                        "VENDEDOR".to_string()
+                    };
+                }
+            }
+            if let Some(tok) = req.token_acceso {
+                if !tok.trim().is_empty() {
+                    u.token_acceso = tok.trim().to_string();
+                }
+            }
+            Some(u.clone())
+        } else {
+            None
+        }
+    };
+
+    if let Some(u) = actualizado {
+        if let Err(error) = state.guardar_staff_supabase(&u).await {
+            *state.staff.write().unwrap() = staff_antes;
+            return (StatusCode::BAD_GATEWAY, format!("No se pudo actualizar el usuario staff en Supabase: {error}")).into_response();
+        }
+        return (StatusCode::OK, Json(u)).into_response();
+    }
+    (StatusCode::NOT_FOUND, "Usuario no encontrado").into_response()
 }
 
 async fn admin_eliminar_vendedor(
@@ -2193,8 +2876,10 @@ async fn admin_eliminar_vendedor(
         )
             .into_response();
     }
+    if let Err(error) = state.eliminar_staff_supabase(&id).await {
+        return (StatusCode::BAD_GATEWAY, format!("No se pudo eliminar el usuario staff en Supabase: {error}")).into_response();
+    }
     state.staff.write().unwrap().retain(|u| u.id != id);
-    state.eliminar_staff_supabase(&id).await;
     StatusCode::OK.into_response()
 }
 
@@ -2273,9 +2958,12 @@ async fn admin_dashboard(
     let mut map_prendas: HashMap<String, (u32, u64)> = HashMap::new();
     let mut map_tallas: HashMap<String, (u32, u64)> = HashMap::new();
     let mut map_ciudades: HashMap<String, (u32, u64)> = HashMap::new();
+    let mut map_desc: HashMap<String, (u32, u64)> = HashMap::new();
+    let mut map_combo: HashMap<String, (u32, u64)> = HashMap::new();
+    let mut map_rango: HashMap<String, (u32, u64)> = HashMap::new();
 
     for f in &filtradas {
-        if f.estado_pago == "ANULADA" {
+        if f.estado_pago == "ANULADA" || f.estado_pago == "ANULADO" {
             anuladas += 1;
             total_anulado += f.total_pagado_cop;
             continue;
@@ -2284,18 +2972,49 @@ async fn admin_dashboard(
             rechazadas += 1;
             continue;
         }
-        if f.estado_pago.contains("PENDIENTE") {
+        if f.estado_pago.contains("PENDIENTE") || f.estado_pago == "CONFIRMADO_CONTRAENTREGA" {
             pendientes += 1;
         } else {
             pagadas += 1;
             total_ingresos += f.total_pagado_cop;
         }
+
         let ev = map_vend.entry(f.vendedor_nombre.clone()).or_insert((0, 0));
         ev.0 += 1;
         ev.1 += f.total_pagado_cop;
+
         let ec = map_ciudades.entry(f.ciudad.clone()).or_insert((0, 0));
         ec.0 += 1;
         ec.1 += f.total_pagado_cop;
+
+        let etiq_desc = if f.descuento_aplicado_cop > 0 {
+            "Con Descuento / Cupón"
+        } else {
+            "Precio Regular"
+        };
+        let ed = map_desc.entry(etiq_desc.to_string()).or_insert((0, 0));
+        ed.0 += 1;
+        ed.1 += f.total_pagado_cop;
+
+        let etiq_combo = if f.es_combo_outfit {
+            "Combo / Outfit"
+        } else {
+            "Compra Individual"
+        };
+        let ecb = map_combo.entry(etiq_combo.to_string()).or_insert((0, 0));
+        ecb.0 += 1;
+        ecb.1 += f.total_pagado_cop;
+
+        let etiq_rango = if f.total_pagado_cop < 150_000 {
+            "Menos de $150k"
+        } else if f.total_pagado_cop <= 300_000 {
+            "$150k - $300k"
+        } else {
+            "Más de $300k"
+        };
+        let er = map_rango.entry(etiq_rango.to_string()).or_insert((0, 0));
+        er.0 += 1;
+        er.1 += f.total_pagado_cop;
 
         for it in &f.items {
             prendas_vendidas += it.cantidad;
@@ -2303,9 +3022,11 @@ async fn admin_dashboard(
             let ecat = map_cat.entry(it.categoria.clone()).or_insert((0, 0));
             ecat.0 += it.cantidad;
             ecat.1 += monto;
+
             let ep = map_prendas.entry(it.nombre.clone()).or_insert((0, 0));
             ep.0 += it.cantidad;
             ep.1 += monto;
+
             let et = map_tallas.entry(it.talla.clone()).or_insert((0, 0));
             et.0 += it.cantidad;
             et.1 += monto;
@@ -2330,6 +3051,7 @@ async fn admin_dashboard(
     } else {
         0
     };
+
     let mut facturas_orden_inverso = filtradas;
     facturas_orden_inverso.reverse();
 
@@ -2351,9 +3073,9 @@ async fn admin_dashboard(
             prendas_top: convertir(map_prendas),
             tallas_top: convertir(map_tallas),
             ciudades_top: convertir(map_ciudades),
-            ventas_descuento_vs_normal: vec![],
-            ventas_combo_vs_individual: vec![],
-            rangos_precio: vec![],
+            ventas_descuento_vs_normal: convertir(map_desc),
+            ventas_combo_vs_individual: convertir(map_combo),
+            rangos_precio: convertir(map_rango),
             facturas: facturas_orden_inverso,
         }),
     )
@@ -2386,12 +3108,13 @@ async fn staff_mis_ventas(
         .filter(|f| f.vendedor_nombre == user.nombre)
         .cloned()
         .collect();
+
     let mut cerradas = 0;
     let mut anuladas = 0;
     let mut prendas = 0;
     let mut total = 0;
     for f in &mias {
-        if f.estado_pago == "ANULADA" {
+        if f.estado_pago == "ANULADA" || f.estado_pago == "ANULADO" {
             anuladas += 1;
         } else {
             cerradas += 1;
@@ -2401,6 +3124,7 @@ async fn staff_mis_ventas(
             }
         }
     }
+
     (
         StatusCode::OK,
         Json(ReporteVendedorPersonal {
@@ -2424,19 +3148,119 @@ async fn staff_despachar_pedido(
     if let Err(c) = validar_staff(&state, &headers, false) {
         return c.into_response();
     }
-    let mut fac_opt = None;
+
+    let _orden_guard = state.orden_lock.lock().await;
+    let mut factura_actualizada = match state
+        .facturas
+        .read()
+        .unwrap()
+        .iter()
+        .find(|f| f.numero_factura == num_factura)
+        .cloned()
     {
-        let mut facs = state.facturas.write().unwrap();
-        if let Some(f) = facs.iter_mut().find(|f| f.numero_factura == num_factura) {
-            f.despachado = true;
-            fac_opt = Some(f.clone());
+        Some(f) => f,
+        None => return (StatusCode::NOT_FOUND, "Factura no encontrada").into_response(),
+    };
+
+    factura_actualizada.despachado = true;
+    if factura_actualizada.estado_envio == "POR_DESPACHAR" {
+        factura_actualizada.estado_envio = "DESPACHADO".to_string();
+    }
+
+    if let Err(error) = state.guardar_factura_supabase(&factura_actualizada).await {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("No se confirmó el despacho porque Supabase rechazó la factura: {error}"),
+        )
+            .into_response();
+    }
+
+    if let Some(f) = state
+        .facturas
+        .write()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f.numero_factura == num_factura)
+    {
+        *f = factura_actualizada.clone();
+    }
+
+    (StatusCode::OK, Json(factura_actualizada)).into_response()
+}
+
+async fn staff_actualizar_logistica(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(num_factura): Path<String>,
+    Json(req): Json<ActualizarLogisticaReq>,
+) -> impl IntoResponse {
+    if let Err(c) = validar_staff(&state, &headers, false) {
+        return c.into_response();
+    }
+
+    let _orden_guard = state.orden_lock.lock().await;
+    let mut factura_actualizada = match state
+        .facturas
+        .read()
+        .unwrap()
+        .iter()
+        .find(|f| f.numero_factura == num_factura)
+        .cloned()
+    {
+        Some(f) => f,
+        None => return (StatusCode::NOT_FOUND, "Factura no encontrada").into_response(),
+    };
+
+    if let Some(est) = req.estado_envio {
+        if !est.trim().is_empty() {
+            factura_actualizada.estado_envio = est.trim().to_string();
+            if factura_actualizada.estado_envio != "POR_DESPACHAR" {
+                factura_actualizada.despachado = true;
+            }
         }
     }
-    if let Some(f) = fac_opt {
-        state.guardar_factura_supabase(&f).await;
-        return (StatusCode::OK, Json(f)).into_response();
+    if let Some(transp) = req.transportadora {
+        if !transp.trim().is_empty() {
+            factura_actualizada.transportadora = Some(transp.trim().to_string());
+        }
     }
-    (StatusCode::NOT_FOUND, "Factura no encontrada").into_response()
+    if let Some(guia) = req.numero_guia {
+        if !guia.trim().is_empty() {
+            factura_actualizada.numero_guia = Some(guia.trim().to_string());
+            factura_actualizada.despachado = true;
+            factura_actualizada.estado_envio = "EN_CAMINO".to_string();
+        }
+    }
+    if let Some(comp) = req.comprobante_url {
+        if !comp.trim().is_empty() {
+            factura_actualizada.comprobante_url = Some(comp.trim().to_string());
+        }
+    }
+    if let Some(est_pago) = req.estado_pago {
+        if !est_pago.trim().is_empty() {
+            factura_actualizada.estado_pago = est_pago.trim().to_string();
+        }
+    }
+
+    if let Err(error) = state.guardar_factura_supabase(&factura_actualizada).await {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("No se confirmó el cambio logístico porque Supabase rechazó la factura: {error}"),
+        )
+            .into_response();
+    }
+
+    if let Some(f) = state
+        .facturas
+        .write()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f.numero_factura == num_factura)
+    {
+        *f = factura_actualizada.clone();
+    }
+
+    (StatusCode::OK, Json(factura_actualizada)).into_response()
 }
 
 async fn staff_anular_factura(
@@ -2449,49 +3273,123 @@ async fn staff_anular_factura(
         Ok(u) => u,
         Err(c) => return c.into_response(),
     };
-    let mut fac_opt = None;
-    let mut devolver = Vec::new();
+
+    // La anulación y la devolución de inventario se serializan con las ventas para
+    // evitar que una venta simultánea lea el stock antes de esta actualización.
+    let _orden_guard = state.orden_lock.lock().await;
+
+    let factura_original = match state
+        .facturas
+        .read()
+        .unwrap()
+        .iter()
+        .find(|f| f.numero_factura == num_factura)
+        .cloned()
     {
-        let mut facs = state.facturas.write().unwrap();
-        if let Some(f) = facs.iter_mut().find(|f| f.numero_factura == num_factura) {
-            if f.estado_pago != "ANULADA" {
-                f.estado_pago = "ANULADA".to_string();
-                f.motivo_anulacion = Some(req.motivo);
-                f.anulado_por = Some(user.nombre);
-                devolver = f.items.clone();
-            }
-            fac_opt = Some(f.clone());
+        Some(f) => f,
+        None => return (StatusCode::NOT_FOUND, "Factura no encontrada").into_response(),
+    };
+
+    if factura_original.estado_pago == "ANULADA" {
+        return (StatusCode::OK, Json(factura_original)).into_response();
+    }
+
+    let mut factura_actualizada = factura_original.clone();
+    factura_actualizada.estado_pago = "ANULADA".to_string();
+    factura_actualizada.estado_envio = "ANULADA".to_string();
+    factura_actualizada.motivo_anulacion = Some(req.motivo);
+    factura_actualizada.anulado_por = Some(user.nombre);
+
+    // Preparar la devolución en una copia; no modificar memoria hasta que todas
+    // las escrituras de Supabase hayan sido confirmadas.
+    let productos_originales = state.productos.read().unwrap().clone();
+    let mut productos_candidatos = productos_originales.clone();
+    for item in &factura_original.items {
+        if let Some(producto) = productos_candidatos
+            .iter_mut()
+            .find(|p| p.id == item.producto_id)
+        {
+            reintegrar_stock_producto(
+                producto,
+                &item.talla,
+                if item.color.trim().is_empty() {
+                    None
+                } else {
+                    Some(item.color.as_str())
+                },
+                item.cantidad,
+            );
         }
     }
-    if !devolver.is_empty() {
-        let mut prods_mod = Vec::new();
-        {
-            let mut prods = state.productos.write().unwrap();
-            for it in devolver {
-                if let Some(p) = prods.iter_mut().find(|p| p.id == it.producto_id) {
-                    reintegrar_stock_producto(
-                        p,
-                        &it.talla,
-                        if it.color.trim().is_empty() {
-                            None
-                        } else {
-                            Some(it.color.as_str())
-                        },
-                        it.cantidad,
-                    );
-                    prods_mod.push(p.clone());
+
+    let productos_modificados: Vec<Producto> = productos_candidatos
+        .iter()
+        .filter(|producto| {
+            productos_originales
+                .iter()
+                .find(|original| original.id == producto.id)
+                .map(|original| {
+                    original.tallas_stock != producto.tallas_stock
+                        || original.colores_stock != producto.colores_stock
+                })
+                .unwrap_or(false)
+        })
+        .cloned()
+        .collect();
+
+    let mut productos_guardados: Vec<String> = Vec::new();
+    for producto in &productos_modificados {
+        if let Err(error) = state.guardar_producto_supabase(producto).await {
+            for id in &productos_guardados {
+                if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                    if let Err(error_reversion) = state.guardar_producto_supabase(original).await {
+                        eprintln!("🚨 No se pudo revertir inventario de {}: {}", id, error_reversion);
+                    }
+                }
+            }
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("No se anuló la factura porque no se pudo devolver el inventario: {error}"),
+            )
+                .into_response();
+        }
+        productos_guardados.push(producto.id.clone());
+    }
+
+    if let Err(error) = state.guardar_factura_supabase(&factura_actualizada).await {
+        for id in &productos_guardados {
+            if let Some(original) = productos_originales.iter().find(|p| &p.id == id) {
+                if let Err(error_reversion) = state.guardar_producto_supabase(original).await {
+                    eprintln!("🚨 No se pudo revertir inventario de {} después de fallo de anulación: {}", id, error_reversion);
                 }
             }
         }
-        for p in prods_mod {
-            state.guardar_producto_supabase(&p).await;
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("No se anuló la factura porque Supabase no confirmó el cambio: {error}"),
+        )
+            .into_response();
+    }
+
+    {
+        let mut productos = state.productos.write().unwrap();
+        for producto_actualizado in &productos_modificados {
+            if let Some(producto) = productos.iter_mut().find(|p| p.id == producto_actualizado.id) {
+                *producto = producto_actualizado.clone();
+            }
         }
     }
-    if let Some(f) = fac_opt {
-        state.guardar_factura_supabase(&f).await;
-        return (StatusCode::OK, Json(f)).into_response();
+    if let Some(factura) = state
+        .facturas
+        .write()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f.numero_factura == num_factura)
+    {
+        *factura = factura_actualizada.clone();
     }
-    (StatusCode::NOT_FOUND, "Factura no encontrada").into_response()
+
+    (StatusCode::OK, Json(factura_actualizada)).into_response()
 }
 
 // ============================================================================
@@ -2500,92 +3398,22 @@ async fn staff_anular_factura(
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
+
     let supabase_url = env::var("SUPABASE_URL").unwrap_or_default();
-    let supabase_key = env::var("SUPABASE_SERVICE_ROLE_KEY")
-        .or_else(|_| env::var("SUPABASE_ANON_KEY"))
-        .unwrap_or_default();
+    let supabase_key = env::var("SUPABASE_SERVICE_ROLE_KEY").unwrap_or_default();
+    if supabase_key.is_empty() {
+        eprintln!("🚨 SUPABASE_SERVICE_ROLE_KEY no está configurada. Las operaciones persistentes quedarán deshabilitadas y deben corregirse antes de producción.");
+    }
     let supabase_bucket =
-        env::var("SUPABASE_BUCKET").unwrap_or_else(|_| "urban-street".to_string());
+        env::var("SUPABASE_BUCKET").unwrap_or_else(|_| "urban-street-media".to_string());
     let public_base_url = env::var("PUBLIC_BASE_URL")
         .or_else(|_| env::var("RENDER_EXTERNAL_URL"))
         .or_else(|_| env::var("BACKEND_URL"))
         .unwrap_or_else(|_| "http://localhost:8080".to_string());
 
-    let mut tallas_camisa = HashMap::new();
-    tallas_camisa.insert("S".to_string(), 6);
-    tallas_camisa.insert("M".to_string(), 10);
-    tallas_camisa.insert("L".to_string(), 8);
-    tallas_camisa.insert("XL".to_string(), 4);
-
-    let mut tallas_jean = HashMap::new();
-    tallas_jean.insert("28".to_string(), 5);
-    tallas_jean.insert("30".to_string(), 8);
-    tallas_jean.insert("32".to_string(), 10);
-    tallas_jean.insert("34".to_string(), 6);
-    tallas_jean.insert("36".to_string(), 3);
-
-    let (cols_hoodie, col_stock_hoodie, _) = consolidar_stock_desde_colores(
-        &tallas_camisa,
-        &vec!["Negro Carbón".to_string(), "Morado Imperial".to_string()],
-        &HashMap::new(),
-    );
-    let (cols_jean, col_stock_jean, _) = consolidar_stock_desde_colores(
-        &tallas_jean,
-        &vec!["Negro Carbón".to_string(), "Gris Humo".to_string()],
-        &HashMap::new(),
-    );
-
-    let productos_semilla = vec![
-        Producto {
-            id: "US-PROD-001".to_string(),
-            nombre: "Hoodie Heavyweight Royal Crown".to_string(),
-            descripcion: "Algodón peruano 100% de 450gr, corte oversize y estampado en alta densidad.".to_string(),
-            categoria: "Hoodies".to_string(),
-            genero: "Unisex".to_string(),
-            precio: 185_000,
-            precio_descuento: Some(159_000),
-            es_drop_exclusivo: true,
-            activo: true,
-            ultimas_unidades: false,
-            tallas_stock: tallas_camisa,
-            colores: cols_hoodie,
-            colores_stock: col_stock_hoodie,
-            imagen_url: String::new(),
-            imagenes: Vec::new(),
-        },
-        Producto {
-            id: "US-PROD-002".to_string(),
-            nombre: "Jean Cargo Tactical Bogotá".to_string(),
-            descripcion: "Denim rígido premium de 14 oz con bolsillos cargo funcionales y bota recta.".to_string(),
-            categoria: "Jeans".to_string(),
-            genero: "Unisex".to_string(),
-            precio: 175_000,
-            precio_descuento: None,
-            es_drop_exclusivo: true,
-            activo: true,
-            ultimas_unidades: true,
-            tallas_stock: tallas_jean,
-            colores: cols_jean,
-            colores_stock: col_stock_jean,
-            imagen_url: String::new(),
-            imagenes: Vec::new(),
-        },
-    ];
-
-    let staff_inicial = vec![
-        UsuarioStaff {
-            id: "STF-001".to_string(),
-            nombre: "Administrador Principal".to_string(),
-            rol: "ADMIN".to_string(),
-            token_acceso: env::var("ADMIN_TOKEN").unwrap_or_else(|_| "URBAN-ADMIN-2026".to_string()),
-        },
-        UsuarioStaff {
-            id: "STF-002".to_string(),
-            nombre: "Asesor WhatsApp 01".to_string(),
-            rol: "VENDEDOR".to_string(),
-            token_acceso: "VENDEDOR-01".to_string(),
-        },
-    ];
+    let productos_semilla: Vec<Producto> = Vec::new();
+    // No crear personal de demostración ni usar tokens predeterminados.
+    let staff_inicial: Vec<UsuarioStaff> = Vec::new();
 
     let state = Arc::new(AppState {
         productos: RwLock::new(productos_semilla),
@@ -2616,6 +3444,7 @@ async fn main() {
         facturas: RwLock::new(Vec::new()),
         postulaciones: RwLock::new(Vec::new()),
         reservas: RwLock::new(Vec::new()),
+        orden_lock: tokio::sync::Mutex::new(()),
         http: Client::new(),
         supabase_url,
         supabase_key,
@@ -2683,6 +3512,10 @@ async fn main() {
             put(staff_despachar_pedido),
         )
         .route(
+            "/api/staff/logistica/:num_factura",
+            put(staff_actualizar_logistica),
+        )
+        .route(
             "/api/staff/anular/:num_factura",
             put(staff_anular_factura),
         )
@@ -2706,7 +3539,7 @@ async fn main() {
         )
         .route(
             "/api/admin/vendedores/:id",
-            delete(admin_eliminar_vendedor),
+            put(admin_actualizar_vendedor).delete(admin_eliminar_vendedor),
         )
         .route("/api/admin/postulaciones", get(admin_listar_postulaciones))
         .route("/api/admin/dashboard", get(admin_dashboard))
@@ -2722,4 +3555,43 @@ async fn main() {
     println!("👑 Servidor Urban Street corriendo en http://{}", addr);
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod pruebas_catalogo {
+    use super::*;
+    fn ejemplo() -> Producto {
+        producto_desde_fila(json!({
+            "sku":"US-002","nombre":"Cargo","categoria":"Pantalón",
+            "genero":"Unisex","precio":120000.00,"activo":true,
+            "stock_por_talla":{"28":3},"es_drop_exclusivo":false
+        })).unwrap()
+    }
+    #[test]
+    fn conserva_sku_y_calcula_total() {
+        let fila=fila_producto(&ejemplo()).unwrap();
+        assert_eq!(fila["sku"],"US-002");
+        assert!(fila.get("id").is_none());
+        assert_eq!(fila["stock_total"],3);
+        assert_eq!(producto_desde_fila(fila).unwrap().precio,120000);
+    }
+    #[test]
+    fn talla_inexistente_no_descontada(){
+        let mut p=ejemplo();
+        assert!(descontar_stock_producto(&mut p,"30",None,1).is_err());
+        assert!(descontar_stock_producto(&mut p,"28",None,4).is_err());
+        assert_eq!(p.tallas_stock["28"],3);
+    }
+    #[test]
+    fn reserva_solo_afecta_disponibilidad(){
+        let mut p=ejemplo();
+        let mut visible=p.clone();
+        let r=ReservaTemporal{reserva_id:"r".into(),producto_id:p.id.clone(),
+            talla:"28".into(),color:String::new(),cantidad:1,expira_timestamp:Local::now().timestamp()+600};
+        aplicar_reservas(&mut visible,&[r]).unwrap();
+        assert_eq!(visible.tallas_stock["28"],2);
+        assert_eq!(p.tallas_stock["28"],3);
+        descontar_stock_producto(&mut p,"28",None,1).unwrap();
+        assert_eq!(p.tallas_stock["28"],2);
+    }
 }

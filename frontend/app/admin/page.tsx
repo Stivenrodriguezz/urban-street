@@ -227,7 +227,7 @@ const SUPABASE_URL = (process.env.NEXT_PUBLIC_SUPABASE_URL || "")
   .trim()
   .replace(/\/+$/, "");
 const SUPABASE_ANON_KEY = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
-const SUPABASE_BUCKET = "urban-street";
+const SUPABASE_BUCKET = (process.env.NEXT_PUBLIC_SUPABASE_BUCKET || "urban-street-media").trim();
 
 function escaparHtml(texto: string): string {
   return String(texto || "")
@@ -960,193 +960,48 @@ async function subirArchivoStorage(
   return null;
 }
 
-async function sincronizarProductoSupabaseDirecto(prod: Partial<Producto> & { id: string }) {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY || !prod.id) return;
+async function sincronizarFacturaSupabaseDirecto(
+  fac: FacturaAutomatica,
+  tokenStaff: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!tokenStaff.trim()) {
+    return { ok: false, error: "No hay una sesión de staff activa." };
+  }
+
+  if (!fac.numero_factura?.trim()) {
+    return { ok: false, error: "La factura no tiene un número válido." };
+  }
+
   try {
-    const resPatch = await fetch(
-      `${SUPABASE_URL}/rest/v1/productos?id=eq.${encodeURIComponent(prod.id)}`,
+    const res = await fetch(
+      `${API_URL}/api/staff/logistica/${encodeURIComponent(fac.numero_factura)}`,
       {
-        method: "PATCH",
+        method: "PUT",
         headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
           "Content-Type": "application/json",
-          Prefer: "return=representation",
+          "x-staff-token": tokenStaff,
         },
-        body: JSON.stringify(prod),
+        body: JSON.stringify({
+          estado_envio: fac.estado_envio || (fac.numero_guia ? "EN_CAMINO" : "POR_DESPACHAR"),
+          transportadora: fac.transportadora ?? null,
+          numero_guia: fac.numero_guia ?? null,
+          comprobante_url: fac.comprobante_url ?? null,
+          estado_pago: fac.estado_pago || null,
+        }),
       }
     );
 
-    if (resPatch.ok) {
-      const filas = await resPatch.json().catch(() => []);
-      if (Array.isArray(filas) && filas.length === 0) {
-        await fetch(`${SUPABASE_URL}/rest/v1/productos`, {
-          method: "POST",
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-            "Content-Type": "application/json",
-            Prefer: "resolution=merge-duplicates,return=minimal",
-          },
-          body: JSON.stringify(prod),
-        });
-      }
-    }
-  } catch {
-    // Respaldo no bloqueante
-  }
-}
-
-async function sincronizarFacturaSupabaseDirecto(
-  fac: FacturaAutomatica
-): Promise<{ ok: boolean; error?: string }> {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    return { ok: false, error: "Variables de Supabase no configuradas" };
-  }
-
-  const numFacturaSeguro =
-    fac.numero_factura && fac.numero_factura.trim() !== ""
-      ? fac.numero_factura.trim()
-      : `FAC-WA-${Date.now()}`;
-
-  const consecutivoSeguro =
-    Number(fac.consecutivo) > 0 ? Number(fac.consecutivo) : Math.floor(Date.now() / 1000);
-
-  const estadoEnvioSeguro =
-    fac.estado_envio ||
-    (fac.numero_guia ? "EN_CAMINO" : fac.despachado ? "DESPACHADO" : "POR_DESPACHAR");
-
-  const facNormalizada: FacturaAutomatica = {
-    ...fac,
-    numero_factura: numFacturaSeguro,
-    consecutivo: consecutivoSeguro,
-    estado_envio: estadoEnvioSeguro,
-  };
-
-  const registroCompleto = {
-    numero_factura: numFacturaSeguro,
-    consecutivo: consecutivoSeguro,
-    fecha_emision: fac.fecha_emision || new Date().toISOString().slice(0, 19).replace("T", " "),
-    cliente_nombre: fac.cliente_nombre || "",
-    cliente_whatsapp: fac.cliente_whatsapp || "",
-    cliente_correo: fac.cliente_correo || "",
-    pais: fac.pais || "Colombia",
-    departamento: fac.departamento || "Bogotá D.C.",
-    ciudad: fac.ciudad || "Bogotá D.C.",
-    direccion_envio: fac.direccion_envio || "",
-    tipo_entrega: fac.tipo_entrega || "Estándar Programado",
-    fecha_entrega_programada: fac.fecha_entrega_programada || "",
-    tiempo_estimado_entrega: fac.tiempo_estimado_entrega || "1 a 2 días hábiles",
-    canal_venta: fac.canal_venta || "WHATSAPP_STAFF",
-    vendedor_nombre: fac.vendedor_nombre || "Staff",
-    metodo_pago: fac.metodo_pago || "TRANSFERENCIA_RECIBIDA",
-    comprobante_url: fac.comprobante_url || null,
-    items: fac.items || [],
-    detalle_items: fac.detalle_items || "",
-    subtotal_prendas_cop: Number(fac.subtotal_prendas_cop || 0),
-    descuento_aplicado_cop: Number(fac.descuento_aplicado_cop || 0),
-    valor_domicilio_cop: Number(fac.valor_domicilio_cop || 0),
-    total_pagado_cop: Number(fac.total_pagado_cop || 0),
-    estado_pago: fac.estado_pago || "PAGADO",
-    despachado: Boolean(fac.despachado || estadoEnvioSeguro !== "POR_DESPACHAR"),
-    estado_envio: estadoEnvioSeguro,
-    transportadora: fac.transportadora || null,
-    numero_guia: fac.numero_guia || null,
-    es_combo_outfit: Boolean(fac.es_combo_outfit),
-    motivo_anulacion: fac.motivo_anulacion || null,
-    anulado_por: fac.anulado_por || null,
-    datos_completos: facNormalizada,
-  };
-
-  const headers = {
-    apikey: SUPABASE_ANON_KEY,
-    Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-    "Content-Type": "application/json",
-    Prefer: "resolution=merge-duplicates,return=minimal",
-  };
-
-  const guardarEnTabla = async (tabla: string): Promise<{ ok: boolean; error?: string }> => {
-    const url = `${SUPABASE_URL}/rest/v1/${tabla}?on_conflict=numero_factura`;
-
-    try {
-      const completo = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(registroCompleto),
-      });
-
-      if (completo.ok) return { ok: true };
-
-      // Compatibilidad con tablas que tengan columnas opcionales distintas.
-      const minimo = await fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          numero_factura: numFacturaSeguro,
-          consecutivo: consecutivoSeguro,
-          fecha_emision: registroCompleto.fecha_emision,
-          cliente_nombre: registroCompleto.cliente_nombre,
-          cliente_whatsapp: registroCompleto.cliente_whatsapp,
-          ciudad: registroCompleto.ciudad,
-          vendedor_nombre: registroCompleto.vendedor_nombre,
-          metodo_pago: registroCompleto.metodo_pago,
-          detalle_items: registroCompleto.detalle_items,
-          total_pagado_cop: registroCompleto.total_pagado_cop,
-          estado_pago: registroCompleto.estado_pago,
-          despachado: registroCompleto.despachado,
-          motivo_anulacion: registroCompleto.motivo_anulacion,
-          anulado_por: registroCompleto.anulado_por,
-          datos_completos: facNormalizada,
-        }),
-      });
-
-      if (!minimo.ok) return { ok: false, error: await minimo.text() };
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: String(error) };
-    }
-  };
-
-  const esVentaWhatsApp = String(registroCompleto.canal_venta || "")
-    .toUpperCase()
-    .includes("WHATSAPP");
-
-  // Se conserva la tabla histórica para no afectar los procesos que ya dependen de ella.
-  const resultadoTablaOriginal = await guardarEnTabla("urban_street_facturas");
-
-  if (esVentaWhatsApp) {
-    // La tabla independiente es el respaldo principal para todas las ventas asistidas,
-    // tanto las registradas por ADMIN como por VENDEDOR.
-    const resultadoWhatsApp = await guardarEnTabla("urban_street_facturas_whatsapp");
-
-    if (!resultadoWhatsApp.ok) {
-      console.error(
-        "Error guardando venta WhatsApp en su tabla independiente:",
-        resultadoWhatsApp.error
-      );
-      return {
-        ok: false,
-        error: `No se pudo guardar en urban_street_facturas_whatsapp: ${resultadoWhatsApp.error || "Error desconocido"}`,
-      };
-    }
-
-    if (!resultadoTablaOriginal.ok) {
-      console.warn(
-        "La venta WhatsApp quedó guardada en la tabla independiente, pero no en la tabla histórica:",
-        resultadoTablaOriginal.error
-      );
+    if (!res.ok) {
+      const detalle = await res.text().catch(() => "Error desconocido del servidor.");
+      return { ok: false, error: `HTTP ${res.status}: ${detalle}` };
     }
 
     return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-
-  if (!resultadoTablaOriginal.ok) {
-    console.error("Error guardando factura en Supabase:", resultadoTablaOriginal.error);
-    return { ok: false, error: resultadoTablaOriginal.error };
-  }
-
-  return { ok: true };
 }
+
 const TALLAS_INICIALES = obtenerTallasSugeridas("Hoodies", "Unisex");
 const COLORES_INICIALES = ["Negro Carbón"];
 
@@ -1390,156 +1245,45 @@ export default function UrbanStreetAdminPanel() {
   };
 
   const cargarClientesCRM = async (token: string) => {
-    let cargados: ClienteFidelizacion[] = [];
+    try {
+      const res = await fetch(`${API_URL}/api/staff/clientes`, {
+        headers: { "x-staff-token": token },
+        cache: "no-store",
+      });
 
-    if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-      try {
-        const resSupa = await fetch(
-          `${SUPABASE_URL}/rest/v1/clientes?select=*&order=fecha_registro.desc`,
-          {
-            headers: {
-              apikey: SUPABASE_ANON_KEY,
-              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-            },
-          }
-        );
-        if (resSupa.ok) {
-          const data = await resSupa.json();
-          if (Array.isArray(data)) cargados = data;
-        }
-      } catch {
-        // continuar con respaldo
+      if (!res.ok) {
+        throw new Error(`No se pudo consultar el CRM (HTTP ${res.status}): ${await res.text()}`);
       }
+
+      const data: ClienteFidelizacion[] = await res.json();
+      if (!Array.isArray(data)) {
+        throw new Error("El backend devolvió un formato inesperado para clientes.");
+      }
+
+      // Una respuesta correcta vacía también es válida: no se recupera una copia obsoleta.
+      setClientesLista(data);
+      try {
+        localStorage.setItem("urban_street_clientes_v1", JSON.stringify(data));
+      } catch {
+        // El almacenamiento local es solo caché; no invalida el registro del servidor.
+      }
+      return;
+    } catch (error) {
+      console.error("No se pudo cargar el CRM desde el backend:", error);
     }
 
-    if (cargados.length === 0) {
-      try {
-        const resRust = await fetch(`${API_URL}/api/staff/clientes`, {
-          headers: { "x-staff-token": token },
-        });
-        if (resRust.ok) {
-          const data = await resRust.json();
-          if (Array.isArray(data)) cargados = data;
-        }
-      } catch {
-        // continuar con respaldo local
+    // Respaldo visual si el backend no responde. Nunca se considera persistencia oficial.
+    try {
+      const local = localStorage.getItem("urban_street_clientes_v1");
+      if (local) {
+        const parsed = JSON.parse(local);
+        if (Array.isArray(parsed)) setClientesLista(parsed);
       }
-    }
-
-    if (cargados.length === 0) {
-      try {
-        const local = localStorage.getItem("urban_street_clientes_v1");
-        if (local) {
-          const parsed = JSON.parse(local);
-          if (Array.isArray(parsed)) cargados = parsed;
-        }
-      } catch {
-        // ignorar
-      }
-    }
-
-    if (cargados.length > 0) {
-      setClientesLista(cargados);
-      try {
-        localStorage.setItem("urban_street_clientes_v1", JSON.stringify(cargados));
-      } catch {
-        // ignorar
-      }
+    } catch {
+      // Se conserva el último estado visible.
     }
   };
 
-  const cargarFacturasDesdeSupabase = async (): Promise<FacturaAutomatica[]> => {
-    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return [];
-
-    const cargarTabla = async (tabla: string): Promise<any[]> => {
-      try {
-        const res = await fetch(
-          `${SUPABASE_URL}/rest/v1/${tabla}?select=*&order=consecutivo.desc`,
-          {
-            headers: {
-              apikey: SUPABASE_ANON_KEY,
-              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-            },
-          }
-        );
-        if (!res.ok) {
-          console.error(`No se pudieron cargar facturas desde ${tabla}:`, await res.text());
-          return [];
-        }
-        const filas = await res.json();
-        return Array.isArray(filas) ? filas : [];
-      } catch (error) {
-        console.error(`Error consultando ${tabla}:`, error);
-        return [];
-      }
-    };
-
-    const [facturasOriginales, facturasWhatsApp] = await Promise.all([
-      cargarTabla("urban_street_facturas"),
-      cargarTabla("urban_street_facturas_whatsapp"),
-    ]);
-
-    const normalizarFila = (r: any): FacturaAutomatica => {
-      const dc = r.datos_completos && typeof r.datos_completos === "object" ? r.datos_completos : {};
-      return {
-        consecutivo: r.consecutivo ?? dc.consecutivo ?? 0,
-        numero_factura: r.numero_factura || dc.numero_factura || "",
-        fecha_emision: r.fecha_emision || dc.fecha_emision || "",
-        cliente_nombre: r.cliente_nombre || dc.cliente_nombre || "",
-        cliente_whatsapp: r.cliente_whatsapp || dc.cliente_whatsapp || "",
-        cliente_correo: r.cliente_correo || dc.cliente_correo || "",
-        pais: r.pais || dc.pais || "Colombia",
-        departamento: r.departamento || dc.departamento || "Bogotá D.C.",
-        ciudad: r.ciudad || dc.ciudad || "Bogotá D.C.",
-        direccion_envio: r.direccion_envio || dc.direccion_envio || "",
-        tipo_entrega: r.tipo_entrega || dc.tipo_entrega || "Estándar Programado",
-        fecha_entrega_programada: r.fecha_entrega_programada || dc.fecha_entrega_programada || "",
-        tiempo_estimado_entrega: r.tiempo_estimado_entrega || dc.tiempo_estimado_entrega || "",
-        canal_venta: r.canal_venta || dc.canal_venta || "WEB",
-        vendedor_nombre: r.vendedor_nombre || dc.vendedor_nombre || "Tienda Web",
-        metodo_pago: r.metodo_pago || dc.metodo_pago || "",
-        comprobante_url: r.comprobante_url ?? dc.comprobante_url ?? null,
-        items: Array.isArray(r.items) ? r.items : Array.isArray(dc.items) ? dc.items : [],
-        detalle_items: r.detalle_items || dc.detalle_items || "",
-        subtotal_prendas_cop: Number(r.subtotal_prendas_cop ?? dc.subtotal_prendas_cop ?? 0),
-        descuento_aplicado_cop: Number(r.descuento_aplicado_cop ?? dc.descuento_aplicado_cop ?? 0),
-        valor_domicilio_cop: Number(r.valor_domicilio_cop ?? dc.valor_domicilio_cop ?? 0),
-        total_pagado_cop: Number(r.total_pagado_cop ?? dc.total_pagado_cop ?? 0),
-        estado_pago: r.estado_pago || dc.estado_pago || "PAGADO",
-        despachado: Boolean(r.despachado ?? dc.despachado),
-        estado_envio: r.estado_envio || dc.estado_envio || (r.despachado ? "DESPACHADO" : "POR_DESPACHAR"),
-        transportadora: r.transportadora ?? dc.transportadora ?? null,
-        numero_guia: r.numero_guia ?? dc.numero_guia ?? null,
-        es_combo_outfit: Boolean(r.es_combo_outfit ?? dc.es_combo_outfit),
-        motivo_anulacion: r.motivo_anulacion ?? dc.motivo_anulacion ?? null,
-        anulado_por: r.anulado_por ?? dc.anulado_por ?? null,
-      } as FacturaAutomatica;
-    };
-
-    // Se fusionan por número de factura. La tabla WhatsApp tiene prioridad para
-    // sus registros, mientras la tabla histórica conserva las ventas de la página web.
-    const mapa = new Map<string, FacturaAutomatica>();
-    facturasOriginales.forEach((fila) => {
-      const factura = normalizarFila(fila);
-      if (factura.numero_factura) mapa.set(factura.numero_factura, factura);
-    });
-    facturasWhatsApp.forEach((fila) => {
-      const factura = normalizarFila(fila);
-      if (factura.numero_factura) {
-        mapa.set(factura.numero_factura, {
-          ...(mapa.get(factura.numero_factura) || {}),
-          ...factura,
-          canal_venta: String(factura.canal_venta || "").toUpperCase().includes("WHATSAPP")
-            ? factura.canal_venta
-            : "WHATSAPP_STAFF",
-        });
-      }
-    });
-
-    return Array.from(mapa.values()).sort(
-      (a, b) => (Number(b.consecutivo) || 0) - (Number(a.consecutivo) || 0)
-    );
-  };
   const autenticarToken = async (token: string) => {
     const limpio = token.trim();
     if (!limpio) return;
@@ -1601,46 +1345,32 @@ export default function UrbanStreetAdminPanel() {
     try {
       const headers = { "x-staff-token": token };
 
-      const [resPedidos, resMisVentas, resProdsPub, facturasSupa, resDescPub] = await Promise.all([
-        fetch(`${API_URL}/api/staff/pedidos`, { headers }),
-        fetch(`${API_URL}/api/staff/mis-ventas`, { headers }),
-        fetch(`${API_URL}/api/productos`),
-        cargarFacturasDesdeSupabase(),
-        fetch(`${API_URL}/api/regla-descuento`).catch(() => fetch(`${API_URL}/api/descuentos`)),
+      const [resPedidos, resMisVentas, resProdsPub, resDescPub] = await Promise.all([
+        fetch(`${API_URL}/api/staff/pedidos`, { headers, cache: "no-store" }),
+        fetch(`${API_URL}/api/staff/mis-ventas`, { headers, cache: "no-store" }),
+        fetch(`${API_URL}/api/productos`, { cache: "no-store" }),
+        fetch(`${API_URL}/api/regla-descuento`, { cache: "no-store" }).catch(() =>
+          fetch(`${API_URL}/api/descuentos`, { cache: "no-store" })
+        ),
       ]);
 
       if (resDescPub && resDescPub.ok && !silencioso) {
         setReglaDescuento(await resDescPub.json());
       }
 
-      const pedidosRust: FacturaAutomatica[] = resPedidos.ok ? await resPedidos.json() : [];
-      const mapaPedidos = new Map<string, FacturaAutomatica>();
-      pedidosRust.forEach((f) => mapaPedidos.set(f.numero_factura, f));
-      // Priorizar campos logísticos y comprobantes actualizados en Supabase
-      facturasSupa.forEach((fSupa) => {
-        const previa = mapaPedidos.get(fSupa.numero_factura);
-        if (previa) {
-          mapaPedidos.set(fSupa.numero_factura, {
-            ...previa,
-            ...fSupa,
-            comprobante_url: fSupa.comprobante_url || previa.comprobante_url || null,
-            transportadora: fSupa.transportadora || previa.transportadora || null,
-            numero_guia: fSupa.numero_guia || previa.numero_guia || null,
-            estado_envio: fSupa.estado_envio || previa.estado_envio,
-            despachado: Boolean(fSupa.despachado || previa.despachado),
-            estado_pago:
-              fSupa.estado_pago === "ANULADA" || previa.estado_pago === "ANULADA"
-                ? "ANULADA"
-                : fSupa.estado_pago || previa.estado_pago,
-          });
-        } else {
-          mapaPedidos.set(fSupa.numero_factura, fSupa);
-        }
-      });
+      if (!resPedidos.ok) {
+        const detalle = await resPedidos.text().catch(() => "Sin detalle del servidor.");
+        throw new Error(`No se pudieron cargar los pedidos (HTTP ${resPedidos.status}): ${detalle}`);
+      }
 
-      const pedidosFusionados = Array.from(mapaPedidos.values()).sort(
-        (a, b) => (b.consecutivo || 0) - (a.consecutivo || 0)
-      );
+      const pedidosRust: FacturaAutomatica[] = await resPedidos.json();
+      if (!Array.isArray(pedidosRust)) {
+        throw new Error("El backend devolvió un formato inesperado para los pedidos.");
+      }
+
+      const pedidosFusionados = pedidosRust
+        .filter((factura) => Boolean(factura?.numero_factura))
+        .sort((a, b) => (Number(b.consecutivo) || 0) - (Number(a.consecutivo) || 0));
       setPedidos(pedidosFusionados);
 
       if (resMisVentas.ok) setMisVentas(await resMisVentas.json());
@@ -1873,26 +1603,7 @@ export default function UrbanStreetAdminPanel() {
       });
 
       if (res.ok) {
-        const creado: Producto | null = await res.json().catch(() => null);
-        if (creado?.id) {
-          await sincronizarProductoSupabaseDirecto({
-            id: creado.id,
-            nombre: prodNombre,
-            descripcion: prodDescripcion.trim(),
-            categoria: prodCategoria,
-            genero: prodGenero,
-            precio: precioNum,
-            precio_descuento: precioDescNum,
-            es_drop_exclusivo: prodDrop,
-            activo: true,
-            ultimas_unidades: prodUltimas,
-            tallas_stock: tallasFinales,
-            colores: coloresForm,
-            colores_stock: matrizStockForm,
-            imagen_url: fotoPortada,
-            imagenes: prodImagenes,
-          });
-        }
+        await res.json().catch(() => null);
         mostrarAviso(
           `👑 Prenda "${prodNombre}" publicada (${totalUnidadesNuevaPrenda} unid. en ${coloresForm.length} color(es)).`
         );
@@ -1931,10 +1642,7 @@ export default function UrbanStreetAdminPanel() {
         body: JSON.stringify(payload),
       });
       if (res.ok) {
-        const prodActualizado: Producto | null = await res.json().catch(() => null);
-        if (prodActualizado) {
-          await sincronizarProductoSupabaseDirecto(prodActualizado);
-        }
+        await res.json().catch(() => null);
         mostrarAviso(msgOk);
         await cargarTodo(tokenActivo, usuarioActual?.rol || "ADMIN");
       } else {
@@ -1962,28 +1670,34 @@ export default function UrbanStreetAdminPanel() {
     }
   };
 
-  const guardarOActualizarClienteSupabase = async (cliente: ClienteFidelizacion) => {
-    if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-      await fetch(`${SUPABASE_URL}/rest/v1/clientes?on_conflict=id`, {
-        method: "POST",
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          "Content-Type": "application/json",
-          Prefer: "resolution=merge-duplicates,return=minimal",
-        },
-        body: JSON.stringify(cliente),
-      }).catch(() => null);
-    }
+  const guardarOActualizarClienteSupabase = async (
+    cliente: ClienteFidelizacion,
+    esEdicion = false
+  ): Promise<ClienteFidelizacion> => {
+    const endpoint = esEdicion
+      ? `${API_URL}/api/staff/clientes/${encodeURIComponent(cliente.id)}`
+      : `${API_URL}/api/staff/clientes`;
 
-    await fetch(`${API_URL}/api/staff/clientes`, {
-      method: "POST",
+    const res = await fetch(endpoint, {
+      method: esEdicion ? "PUT" : "POST",
       headers: {
         "Content-Type": "application/json",
         "x-staff-token": tokenActivo,
       },
       body: JSON.stringify(cliente),
-    }).catch(() => null);
+    });
+
+    const respuesta = await res.text().catch(() => "");
+    if (!res.ok) {
+      throw new Error(`No se pudo guardar el cliente (HTTP ${res.status}): ${respuesta}`);
+    }
+
+    if (!respuesta.trim()) return cliente;
+    try {
+      return JSON.parse(respuesta) as ClienteFidelizacion;
+    } catch {
+      return cliente;
+    }
   };
 
   const registrarClienteCRM = async (e: React.FormEvent) => {
@@ -2012,19 +1726,26 @@ export default function UrbanStreetAdminPanel() {
     };
 
     try {
-      await guardarOActualizarClienteSupabase(nuevoCliente);
-
-      const actualizada = [nuevoCliente, ...clientesLista];
+      const clienteGuardado = await guardarOActualizarClienteSupabase(nuevoCliente);
+      const actualizada = [clienteGuardado, ...clientesLista.filter(
+        (c) => normalizarTelefono(c.whatsapp) !== telNorm
+      )];
       setClientesLista(actualizada);
-      localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
+      try {
+        localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
+      } catch {
+        // La caché local no reemplaza el registro persistido en el backend.
+      }
 
-      mostrarAviso(`👤 Cliente "${nuevoCliente.nombre}" registrado en el programa de fidelización.`);
+      mostrarAviso(`👤 Cliente "${clienteGuardado.nombre}" registrado en el programa de fidelización.`);
       setCliNombre("");
       setCliWhatsapp("");
       setCliEmail("");
       setCliDireccion("");
       setCliTallaPref("");
       setCliNotas("");
+    } catch (error) {
+      mostrarAviso(`⚠️ ${error instanceof Error ? error.message : "No se pudo guardar el cliente."}`);
     } finally {
       setGuardandoCliente(false);
     }
@@ -2035,14 +1756,20 @@ export default function UrbanStreetAdminPanel() {
     if (!clienteEditandoModal) return;
     setGuardandoCliente(true);
     try {
-      await guardarOActualizarClienteSupabase(clienteEditandoModal);
+      const clienteGuardado = await guardarOActualizarClienteSupabase(clienteEditandoModal, true);
       const actualizada = clientesLista.map((c) =>
-        c.id === clienteEditandoModal.id ? clienteEditandoModal : c
+        c.id === clienteEditandoModal.id ? clienteGuardado : c
       );
       setClientesLista(actualizada);
-      localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
-      mostrarAviso(`✅ Datos de ${clienteEditandoModal.nombre} actualizados correctamente.`);
+      try {
+        localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
+      } catch {
+        // La caché local no reemplaza el registro persistido en el backend.
+      }
+      mostrarAviso(`✅ Datos de ${clienteGuardado.nombre} actualizados correctamente.`);
       setClienteEditandoModal(null);
+    } catch (error) {
+      mostrarAviso(`⚠️ ${error instanceof Error ? error.message : "No se pudo actualizar el cliente."}`);
     } finally {
       setGuardandoCliente(false);
     }
@@ -2068,7 +1795,7 @@ export default function UrbanStreetAdminPanel() {
           talla_preferida: f.items?.[0]?.talla || "",
           notas: "Importado automáticamente desde historial de pedidos",
           registrado_por: usuarioActual?.nombre || "Sistema",
-          fecha_registro: f.fecha_emision.slice(0, 10) || new Date().toISOString().slice(0, 10),
+          fecha_registro: f.fecha_emision?.slice(0, 10) || new Date().toISOString().slice(0, 10),
         });
       }
     });
@@ -2078,23 +1805,32 @@ export default function UrbanStreetAdminPanel() {
       return;
     }
 
-    if (SUPABASE_URL && SUPABASE_ANON_KEY) {
-      await fetch(`${SUPABASE_URL}/rest/v1/clientes`, {
-        method: "POST",
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-          "Content-Type": "application/json",
-          Prefer: "return=minimal",
-        },
-        body: JSON.stringify(nuevos),
-      }).catch(() => null);
+    const guardados: ClienteFidelizacion[] = [];
+    const errores: string[] = [];
+    for (const cliente of nuevos) {
+      try {
+        guardados.push(await guardarOActualizarClienteSupabase(cliente));
+      } catch (error) {
+        errores.push(`${cliente.nombre}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
 
-    const actualizada = [...nuevos, ...clientesLista];
-    setClientesLista(actualizada);
-    localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
-    mostrarAviso(`👑 Se importaron ${nuevos.length} cliente(s) nuevos desde tus facturas.`);
+    if (guardados.length > 0) {
+      const actualizada = [...guardados, ...clientesLista];
+      setClientesLista(actualizada);
+      try {
+        localStorage.setItem("urban_street_clientes_v1", JSON.stringify(actualizada));
+      } catch {
+        // La caché local es opcional.
+      }
+    }
+
+    if (errores.length > 0) {
+      console.error("Errores importando clientes:", errores);
+      mostrarAviso(`⚠️ Se guardaron ${guardados.length} de ${nuevos.length} clientes. Revisa la consola para ver los rechazados.`);
+    } else {
+      mostrarAviso(`👑 Se importaron ${guardados.length} cliente(s) al CRM de Urban Street.`);
+    }
   };
 
   const crearUsuarioStaff = async (e: React.FormEvent) => {
@@ -2221,42 +1957,37 @@ export default function UrbanStreetAdminPanel() {
 
   const despacharPedido = async (numFactura: string) => {
     try {
-      const res = await fetch(`${API_URL}/api/staff/despachar/${numFactura}`, {
+      const res = await fetch(`${API_URL}/api/staff/despachar/${encodeURIComponent(numFactura)}`, {
         method: "PUT",
         headers: { "x-staff-token": tokenActivo },
       });
-      const pedidoActual = pedidos.find((p) => p.numero_factura === numFactura);
-      const facBackend: FacturaAutomatica | null = res.ok ? await res.json().catch(() => null) : null;
 
-      const facActualizada: FacturaAutomatica | null = facBackend
-        ? {
-            ...pedidoActual,
-            ...facBackend,
-            despachado: true,
-            estado_envio: "DESPACHADO",
-          }
-        : pedidoActual
-        ? {
-            ...pedidoActual,
-            despachado: true,
-            estado_envio: "DESPACHADO",
-          }
-        : null;
-
-      if (facActualizada) {
-        await sincronizarFacturaSupabaseDirecto(facActualizada);
-        setPedidos((prev) =>
-          prev.map((p) => (p.numero_factura === numFactura ? facActualizada : p))
-        );
-        if (pedidoSeleccionadoModal?.numero_factura === numFactura) {
-          setPedidoSeleccionadoModal(facActualizada);
-        }
-        mostrarAviso(`📦 Pedido ${numFactura} marcado como DESPACHADO.`);
-      } else {
-        mostrarAviso(`⚠️ No se pudo actualizar el despacho del pedido ${numFactura}.`);
+      if (!res.ok) {
+        const detalle = await res.text().catch(() => "Error desconocido.");
+        mostrarAviso(`⚠️ No se pudo despachar ${numFactura}: ${detalle}`);
+        return;
       }
-    } catch {
-      mostrarAviso("⚠️ Error de conexión al despachar el pedido.");
+
+      const facBackend = (await res.json()) as FacturaAutomatica;
+      if (!facBackend?.numero_factura) {
+        mostrarAviso("⚠️ El servidor no devolvió la factura actualizada. No se cambió la pantalla.");
+        return;
+      }
+
+      const facActualizada: FacturaAutomatica = {
+        ...facBackend,
+        despachado: true,
+        estado_envio: "DESPACHADO",
+      };
+      setPedidos((prev) =>
+        prev.map((p) => (p.numero_factura === numFactura ? facActualizada : p))
+      );
+      if (pedidoSeleccionadoModal?.numero_factura === numFactura) {
+        setPedidoSeleccionadoModal(facActualizada);
+      }
+      mostrarAviso(`📦 Pedido ${numFactura} marcado como DESPACHADO y confirmado por el servidor.`);
+    } catch (error) {
+      mostrarAviso(`⚠️ Error de conexión al despachar: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
@@ -2276,27 +2007,19 @@ export default function UrbanStreetAdminPanel() {
       numero_guia: guiaLimpia,
     };
 
-    // Notificar despacho al backend si aún no estaba despachado
-    if (!fac.despachado) {
-      await fetch(`${API_URL}/api/staff/despachar/${fac.numero_factura}`, {
-        method: "PUT",
-        headers: { "x-staff-token": tokenActivo },
-      }).catch(() => null);
+    const sync = await sincronizarFacturaSupabaseDirecto(facActualizada, tokenActivo);
+    if (!sync.ok) {
+      mostrarAviso(`⚠️ No se guardó la guía en el servidor: ${sync.error || "Error desconocido"}`);
+      return;
     }
 
-    const sync = await sincronizarFacturaSupabaseDirecto(facActualizada);
     setPedidos((prev) =>
       prev.map((p) => (p.numero_factura === fac.numero_factura ? facActualizada : p))
     );
     setPedidoSeleccionadoModal(facActualizada);
-
-    if (sync.ok) {
-      mostrarAviso(
-        `🚚 Pedido ${fac.numero_factura} actualizado a EN CAMINO (${transpLimpia} • Guía #${guiaLimpia}).`
-      );
-    } else {
-      mostrarAviso(`⚠️ Guardado en pantalla, revisa columna en Supabase: ${sync.error}`);
-    }
+    mostrarAviso(
+      `🚚 Pedido ${fac.numero_factura} actualizado a EN CAMINO (${transpLimpia} • Guía #${guiaLimpia}).`
+    );
   };
 
   const adjuntarComprobanteAPedidoExistente = async (fac: FacturaAutomatica, file: File) => {
@@ -2314,19 +2037,19 @@ export default function UrbanStreetAdminPanel() {
         estado_pago: fac.estado_pago.includes("PENDIENTE") ? "PAGADO" : fac.estado_pago,
       };
 
-      const sync = await sincronizarFacturaSupabaseDirecto(facActualizada);
+      const sync = await sincronizarFacturaSupabaseDirecto(facActualizada, tokenActivo);
+      if (!sync.ok) {
+        mostrarAviso(`⚠️ El archivo se cargó, pero la factura no se actualizó: ${sync.error}`);
+        return;
+      }
+
       setPedidos((prev) =>
         prev.map((p) => (p.numero_factura === fac.numero_factura ? facActualizada : p))
       );
       if (pedidoSeleccionadoModal?.numero_factura === fac.numero_factura) {
         setPedidoSeleccionadoModal(facActualizada);
       }
-
-      if (sync.ok) {
-        mostrarAviso(`📎 Comprobante adjuntado a la factura ${fac.numero_factura} en Supabase.`);
-      } else {
-        mostrarAviso(`⚠️ Comprobante subido, pero revisa Supabase: ${sync.error}`);
-      }
+      mostrarAviso(`📎 Comprobante adjuntado y factura ${fac.numero_factura} actualizada.`);
     } finally {
       setSubiendoCompPedido(false);
     }
@@ -2335,55 +2058,53 @@ export default function UrbanStreetAdminPanel() {
   const confirmarAnulacionFactura = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!facturaAnularModal) return;
+    if (!motivoAnulacion.trim()) {
+      mostrarAviso("⚠️ Escribe el motivo de anulación.");
+      return;
+    }
+
     try {
-      const res = await fetch(`${API_URL}/api/staff/anular/${facturaAnularModal}`, {
+      const res = await fetch(`${API_URL}/api/staff/anular/${encodeURIComponent(facturaAnularModal)}`, {
         method: "PUT",
         headers: {
           "Content-Type": "application/json",
           "x-staff-token": tokenActivo,
         },
-        body: JSON.stringify({ motivo: motivoAnulacion }),
+        body: JSON.stringify({ motivo: motivoAnulacion.trim() }),
       });
 
-      const pedidoActual = pedidos.find((p) => p.numero_factura === facturaAnularModal);
-      const facBackend: FacturaAutomatica | null = res.ok ? await res.json().catch(() => null) : null;
-
-      const facAnulada: FacturaAutomatica | null = facBackend
-        ? {
-            ...pedidoActual,
-            ...facBackend,
-            estado_pago: "ANULADA",
-            estado_envio: "ANULADA",
-            motivo_anulacion: motivoAnulacion,
-            anulado_por: usuarioActual?.nombre || "Staff",
-          }
-        : pedidoActual
-        ? {
-            ...pedidoActual,
-            estado_pago: "ANULADA",
-            estado_envio: "ANULADA",
-            motivo_anulacion: motivoAnulacion,
-            anulado_por: usuarioActual?.nombre || "Staff",
-          }
-        : null;
-
-      if (facAnulada) {
-        await sincronizarFacturaSupabaseDirecto(facAnulada);
-        setPedidos((prev) =>
-          prev.map((p) => (p.numero_factura === facturaAnularModal ? facAnulada : p))
-        );
-        if (pedidoSeleccionadoModal?.numero_factura === facturaAnularModal) {
-          setPedidoSeleccionadoModal(facAnulada);
-        }
-        mostrarAviso(`❌ Factura ${facturaAnularModal} anulada y stock reintegrado.`);
-        setFacturaAnularModal(null);
-        setMotivoAnulacion("");
-        await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
-      } else {
-        mostrarAviso(`⚠️ No se pudo anular la factura ${facturaAnularModal}.`);
+      if (!res.ok) {
+        const detalle = await res.text().catch(() => "Error desconocido.");
+        mostrarAviso(`⚠️ No se anuló la factura. El servidor no confirmó el cambio: ${detalle}`);
+        return;
       }
-    } catch {
-      mostrarAviso("⚠️ Error de conexión al anular la factura.");
+
+      const facBackend = (await res.json()) as FacturaAutomatica;
+      if (!facBackend?.numero_factura) {
+        mostrarAviso("⚠️ El servidor no devolvió la factura anulada. Verifica Pedidos antes de continuar.");
+        return;
+      }
+
+      const facAnulada: FacturaAutomatica = {
+        ...facBackend,
+        estado_pago: "ANULADA",
+        estado_envio: "ANULADA",
+        motivo_anulacion: motivoAnulacion.trim(),
+        anulado_por: usuarioActual?.nombre || "Staff",
+      };
+
+      setPedidos((prev) =>
+        prev.map((p) => (p.numero_factura === facturaAnularModal ? facAnulada : p))
+      );
+      if (pedidoSeleccionadoModal?.numero_factura === facturaAnularModal) {
+        setPedidoSeleccionadoModal(facAnulada);
+      }
+      mostrarAviso(`❌ Factura ${facturaAnularModal} anulada y confirmada por el servidor.`);
+      setFacturaAnularModal(null);
+      setMotivoAnulacion("");
+      await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
+    } catch (error) {
+      mostrarAviso(`⚠️ Error de conexión al anular la factura: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
@@ -2471,6 +2192,10 @@ export default function UrbanStreetAdminPanel() {
       mostrarAviso("⚠️ Agrega al menos una prenda a la venta.");
       return;
     }
+    if (!vClienteNombre.trim() || !vClienteWa.trim()) {
+      mostrarAviso("⚠️ El nombre y WhatsApp del cliente son obligatorios.");
+      return;
+    }
 
     const itemsDetalladosLocales: ItemFactura[] = ventaItems.map((it) => {
       const p = productos.find((x) => x.id === it.producto_id);
@@ -2485,10 +2210,6 @@ export default function UrbanStreetAdminPanel() {
       };
     });
 
-    const resumenDetalleLocal = itemsDetalladosLocales
-      .map((it) => `${it.nombre}${it.color ? ` (${it.color})` : ""} [${it.talla}] x${it.cantidad}`)
-      .join(" | ");
-
     try {
       const res = await fetch(`${API_URL}/api/orden`, {
         method: "POST",
@@ -2498,13 +2219,13 @@ export default function UrbanStreetAdminPanel() {
         },
         body: JSON.stringify({
           items: ventaItems,
-          cliente_nombre: vClienteNombre,
-          cliente_whatsapp: vClienteWa,
-          cliente_correo: vClienteEmail,
+          cliente_nombre: vClienteNombre.trim(),
+          cliente_whatsapp: vClienteWa.trim(),
+          cliente_correo: vClienteEmail.trim(),
           pais: vPais,
           departamento: vDepto,
           ciudad: vCiudad,
-          direccion_envio: vDireccion,
+          direccion_envio: vDireccion.trim(),
           tipo_entrega: vTipoEntrega,
           fecha_entrega_programada: vFechaEntrega,
           valor_domicilio_cop: domicilioFinalVenta,
@@ -2515,115 +2236,62 @@ export default function UrbanStreetAdminPanel() {
         }),
       });
 
-      const facBackend: Partial<FacturaAutomatica> = res.ok
-        ? await res.json().catch(() => ({}))
-        : {};
-
-      const maxConsecutivoActual = pedidos.reduce(
-        (max, p) => Math.max(max, Number(p.consecutivo) || 0),
-        1000
-      );
-      const nuevoConsecutivo =
-        Number(facBackend.consecutivo) > 0
-          ? Number(facBackend.consecutivo)
-          : maxConsecutivoActual + 1;
-
-      const numeroFacturaFinal =
-        facBackend.numero_factura && facBackend.numero_factura.trim() !== ""
-          ? facBackend.numero_factura.trim()
-          : `FAC-${String(nuevoConsecutivo).padStart(4, "0")}`;
-
-      const fechaEmisionFinal =
-        facBackend.fecha_emision && facBackend.fecha_emision.trim() !== ""
-          ? facBackend.fecha_emision
-          : new Date().toISOString().slice(0, 19).replace("T", " ");
-
-      const facCompleta: FacturaAutomatica = {
-        consecutivo: nuevoConsecutivo,
-        numero_factura: numeroFacturaFinal,
-        fecha_emision: fechaEmisionFinal,
-        cliente_nombre: vClienteNombre.trim(),
-        cliente_whatsapp: vClienteWa.trim(),
-        cliente_correo: vClienteEmail.trim() || facBackend.cliente_correo || "",
-        pais: vPais,
-        departamento: vDepto,
-        ciudad: vCiudad,
-        direccion_envio: vDireccion.trim(),
-        tipo_entrega: vTipoEntrega,
-        fecha_entrega_programada: vFechaEntrega,
-        tiempo_estimado_entrega:
-          facBackend.tiempo_estimado_entrega ||
-          (vCiudad.toLowerCase().includes("bogot") ? "1 a 2 días hábiles" : "2 a 4 días hábiles"),
-        canal_venta: "WHATSAPP_STAFF",
-        vendedor_nombre: usuarioActual?.nombre || facBackend.vendedor_nombre || "Staff",
-        metodo_pago: vMetodoPago,
-        comprobante_url: vComprobanteUrl || facBackend.comprobante_url || null,
-        items:
-          Array.isArray(facBackend.items) && facBackend.items.length > 0
-            ? facBackend.items
-            : itemsDetalladosLocales,
-        detalle_items: facBackend.detalle_items || resumenDetalleLocal,
-        subtotal_prendas_cop:
-          Number(facBackend.subtotal_prendas_cop) > 0
-            ? Number(facBackend.subtotal_prendas_cop)
-            : subtotalPrendasVenta,
-        descuento_aplicado_cop:
-          facBackend.descuento_aplicado_cop !== undefined
-            ? Number(facBackend.descuento_aplicado_cop)
-            : descuentoCalculadoVenta,
-        valor_domicilio_cop: domicilioFinalVenta,
-        total_pagado_cop: totalFinalVenta,
-        estado_pago:
-          facBackend.estado_pago ||
-          (vMetodoPago === "CONTRAENTREGA" ? "PENDIENTE_CONTRAENTREGA" : "PAGADO"),
-        despachado: false,
-        estado_envio: "POR_DESPACHAR",
-        transportadora: null,
-        numero_guia: null,
-        es_combo_outfit: totalPrendasVenta >= 2,
-        motivo_anulacion: null,
-        anulado_por: null,
-      };
-
-      const syncRes = await sincronizarFacturaSupabaseDirecto(facCompleta);
-
-      // Registrar o actualizar cliente automáticamente si no existía
-      const telNorm = normalizarTelefono(vClienteWa);
-      if (telNorm && !clientesLista.some((c) => normalizarTelefono(c.whatsapp) === telNorm)) {
-        const nuevoCli: ClienteFidelizacion = {
-          id: `CLI-${Date.now().toString().slice(-6)}`,
-          nombre: vClienteNombre.trim(),
-          whatsapp: vClienteWa.trim(),
-          email: vClienteEmail.trim(),
-          ciudad: vCiudad.trim() || "Bogotá D.C.",
-          departamento: vDepto.trim() || "Bogotá D.C.",
-          pais: vPais.trim() || "Colombia",
-          direccion: vDireccion.trim(),
-          talla_preferida: ventaItems[0]?.talla || "",
-          notas: "Registrado automáticamente al facturar venta WhatsApp",
-          registrado_por: usuarioActual?.nombre || "Staff",
-          fecha_registro: new Date().toISOString().slice(0, 10),
-        };
-        await guardarOActualizarClienteSupabase(nuevoCli);
+      const respuestaTexto = await res.text().catch(() => "");
+      let respuesta: any = null;
+      try {
+        respuesta = respuestaTexto ? JSON.parse(respuestaTexto) : null;
+      } catch {
+        respuesta = null;
       }
 
-      // Actualizar estado local inmediatamente
+      if (!res.ok) {
+        const detalle =
+          typeof respuesta === "string"
+            ? respuesta
+            : respuesta?.error || respuesta?.message || respuestaTexto || `HTTP ${res.status}`;
+        mostrarAviso(
+          `⚠️ Venta NO registrada. El servidor/Supabase rechazó la operación: ${String(detalle).slice(0, 260)}`
+        );
+        return;
+      }
+
+      const facBackend = respuesta as FacturaAutomatica | null;
+      if (!facBackend?.numero_factura?.trim()) {
+        mostrarAviso(
+          "⚠️ El servidor respondió sin un número de factura. No se creó una factura local ni se limpió el carrito. Verifica el backend."
+        );
+        return;
+      }
+
+      // El backend calcula precios/descuentos, descuenta el inventario y persiste factura
+      // y cliente. El navegador solo presenta la respuesta ya confirmada.
+      const facCompleta: FacturaAutomatica = {
+        ...facBackend,
+        cliente_correo: facBackend.cliente_correo || vClienteEmail.trim(),
+        canal_venta: facBackend.canal_venta || "WHATSAPP_STAFF",
+        vendedor_nombre: facBackend.vendedor_nombre || usuarioActual?.nombre || "Staff",
+        items: Array.isArray(facBackend.items) ? facBackend.items : itemsDetalladosLocales,
+        subtotal_prendas_cop: Number(facBackend.subtotal_prendas_cop ?? subtotalPrendasVenta),
+        descuento_aplicado_cop: Number(facBackend.descuento_aplicado_cop ?? descuentoCalculadoVenta),
+        valor_domicilio_cop: Number(facBackend.valor_domicilio_cop ?? domicilioFinalVenta),
+        total_pagado_cop: Number(facBackend.total_pagado_cop ?? totalFinalVenta),
+        estado_pago: facBackend.estado_pago || "PAGADO",
+        despachado: Boolean(facBackend.despachado),
+        estado_envio: facBackend.estado_envio || "POR_DESPACHAR",
+        transportadora: facBackend.transportadora ?? null,
+        numero_guia: facBackend.numero_guia ?? null,
+        motivo_anulacion: facBackend.motivo_anulacion ?? null,
+        anulado_por: facBackend.anulado_por ?? null,
+      };
+
       setPedidos((prev) => [
         facCompleta,
         ...prev.filter((p) => p.numero_factura !== facCompleta.numero_factura),
       ]);
-
       imprimirFacturaPDF(facCompleta, vClienteEmail);
-
-      if (syncRes.ok) {
-        mostrarAviso(
-          `👑 Factura ${facCompleta.numero_factura} guardada en Supabase por $${facCompleta.total_pagado_cop.toLocaleString("es-CO")} COP.`
-        );
-      } else {
-        mostrarAviso(
-          `⚠️ Factura ${facCompleta.numero_factura} emitida, pero revisa RLS/columnas en Supabase: ${syncRes.error}`
-        );
-      }
+      mostrarAviso(
+        `👑 Factura ${facCompleta.numero_factura} confirmada y guardada. Total: $${facCompleta.total_pagado_cop.toLocaleString("es-CO")} COP.`
+      );
 
       setVentaItems([]);
       setBusquedaClienteVenta("");
@@ -2635,8 +2303,10 @@ export default function UrbanStreetAdminPanel() {
       setVComprobanteNombre("");
       setVDomicilioManual("");
       await cargarTodo(tokenActivo, usuarioActual?.rol || "VENDEDOR");
-    } catch {
-      mostrarAviso("⚠️ Error de conexión al emitir la factura.");
+    } catch (error) {
+      mostrarAviso(
+        `⚠️ Error de conexión al registrar la venta. El carrito se conserva: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   };
 
